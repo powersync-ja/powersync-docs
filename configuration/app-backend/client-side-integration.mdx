@@ -13,7 +13,7 @@ After you've [instantiated](/intro/setup-guide#instantiate-the-powersync-databas
 
 When you're getting started, we recommend that you focus on the read path first: implement the authenticator, pass it to `connect()` with your instance URL, and check that synced data reaches your app. Then add the uploader to `connect()`.
 
-Add the uploader before your app writes to the local database. Until then, local writes wait in the upload queue, and synced data stops updating: the SDK can't apply new data while mutations wait in the queue, and it reports a download error on the sync status.
+Add the uploader before your app writes to the local database. Until then, mutations wait in the upload queue, and synced data stops updating: the SDK can't apply new data while they wait, and it reports a download error on the sync status.
 
 You can also connect with only one of the two parts. See [Connect Without an Authenticator or Uploader](/client-sdks/usage-examples#connect-without-an-authenticator-or-uploader).
 
@@ -33,11 +33,11 @@ See [Authentication Setup](/configuration/auth/overview) for more details on JWT
 
 ### When `resolveCredentials()` is Called
 
-The SDK can call `resolveCredentials()` on every connection or request, so make it cheap. If your authenticator requests its JWT from your backend, cache the JWT and clear the cache in `invalidateCredentials()`. If it reads the token from an auth library that stores and refreshes it, such as Supabase, return that token, and ask the library to refresh the session in `invalidateCredentials()`. Either way, after `invalidateCredentials()`, the next `resolveCredentials()` call must return a new token. For an example in each SDK, see [Cache the Token in Your Authenticator](/client-sdks/usage-examples#cache-the-token-in-your-authenticator).
+When the SDK needs a new token, it calls `invalidateCredentials()` and then `resolveCredentials()`. The SDK needs a new token when the current token has 30 seconds or less remaining, when the token has expired (for example while the device was offline), or when the PowerSync Service rejects the token with a `401` status.
 
 {/* TODO: Dart only calls invalidateCredentials() before expiry from 2.6.3 (powersync.dart#506). Update the Dart minimum or note the difference when 2.6.3 is released. */}
 
-When the SDK needs a new token, it calls `invalidateCredentials()` and then `resolveCredentials()`. The SDK needs a new token when the current token has 30 seconds or less remaining, when the token has expired (for example while the device was offline), or when the PowerSync Service rejects the token with a `401` status.
+The SDK can call `resolveCredentials()` on every connection or request, so make it cheap. If your authenticator requests its JWT from your backend, cache the JWT and clear the cache in `invalidateCredentials()`. If it reads the token from an auth library that stores and refreshes it, such as Supabase, return that token, and ask the library to refresh the session in `invalidateCredentials()`. Either way, after `invalidateCredentials()`, the next `resolveCredentials()` call must return a new token. For an example in each SDK, see [Cache the Token in Your Authenticator](/client-sdks/usage-examples#cache-the-token-in-your-authenticator).
 
 ### Recommended JWT Expiry Duration
 
@@ -169,13 +169,13 @@ This typically means your `uploadData()` implementation is not calling `.complet
 
 ## Backend Connector
 
-A _backend connector_ is the previous way to connect: a single object that you pass to `connect()`. Its `fetchCredentials()` method returns a JWT and the instance URL, and its `uploadData()` method uploads mutations. Backend connector APIs remain supported in every SDK except Rust and Tauri, which removed them in Rust SDK 0.2.0 and `tauri-plugin-powersync` 0.3.0. If you upgrade a .NET app to v1, follow the [connector upgrade instructions](/client-sdks/reference/dotnet#implement-ipowersyncbackendconnector-with-icustomcheckpointrequestconnector). We plan to deprecate backend connectors in a future release, so use an authenticator and a mutation uploader in new code. This section helps you migrate an existing connector.
+A _backend connector_ is the previous way to connect: a single object that you pass to `connect()`. Its `fetchCredentials()` method returns a JWT and the instance URL, and its `uploadData()` method uploads mutations. Backend connector APIs remain supported in every SDK except Rust and Tauri, which removed them in Rust SDK 0.2.0 and `tauri-plugin-powersync` 0.3.0. We plan to deprecate backend connectors in a future release, so use an authenticator and a mutation uploader in new code. This section helps you migrate an existing connector. If you upgrade a .NET app to v1, follow the [connector upgrade instructions](/client-sdks/reference/dotnet#implement-ipowersyncbackendconnector-with-icustomcheckpointrequestconnector).
 
 To migrate a backend connector:
 
 - Move the token logic from `fetchCredentials()` into `resolveCredentials()`, which returns only the token. Pass the instance URL to `connect()` instead.
 - Pass your `uploadData()` to `connect()` as the mutation uploader. Its parameters can <Tooltip tip="In the JavaScript SDKs, the uploader receives an options object with a database field instead of the database itself.">differ slightly</Tooltip>.
-- Cache the token in your authenticator and clear the cache in `invalidateCredentials()`. The SDK caches what `fetchCredentials()` returns. Don't rely on it to cache what `resolveCredentials()` returns. See [When `resolveCredentials()` is Called](#when-resolvecredentials-is-called).
+- The SDK caches what `fetchCredentials()` returns, but not what `resolveCredentials()` returns. If your connector requested the token from your backend, cache it in your authenticator. See [When `resolveCredentials()` is Called](#when-resolvecredentials-is-called).
 - If your backend connector handles [checkpoint requests](/client-sdks/checkpoint-requests), move `postCheckpointRequest()` to your authenticator. See [Authenticator Changes](/client-sdks/checkpoint-requests#authenticator-changes).
 
 ### When `fetchCredentials()` is Called

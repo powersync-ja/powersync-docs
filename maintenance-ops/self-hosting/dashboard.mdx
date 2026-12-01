@@ -39,84 +39,123 @@ The Self-Hosted Dashboard runs as a Docker container next to your PowerSync Serv
 
 ## Run the Dashboard
 
-<Tip>
-  If you run the Service locally with `powersync docker`, the CLI can add the dashboard to your Compose stack for you. See [Self-Hosted Dashboard](/tools/cli#self-hosted-dashboard) in the CLI docs.
-</Tip>
+<Tabs>
+  <Tab title="CLI">
+    If you run the Service with the [PowerSync CLI](/tools/cli)'s Docker stack (`powersync docker configure`), the CLI adds the dashboard to the stack and creates its API token.
 
-<Steps>
-  <Step title="Create a Token">
-    <Tabs>
-      <Tab title="Docker Compose">
-        Generate a token and save it as `PS_DASHBOARD_TOKEN` in the `.env` file next to `docker-compose.yaml`.
+    {/* TODO: Add the minimum PowerSync CLI version for `--dashboard`, after powersync-cli#79 is released. */}
 
-        If `.env` already has a `PS_DASHBOARD_TOKEN` entry, use that value. Otherwise, run this command from the directory with `docker-compose.yaml`.
-
+    <Steps>
+      <Step title="Add the Dashboard to Your Stack">
         ```bash
-        token=$(openssl rand -hex 32) && printf '\nPS_DASHBOARD_TOKEN=%s\n' "$token" >> .env
-        ```
-      </Tab>
-      <Tab title="docker run">
-        Generate a token and save it in `powersync_admin_token`. Keep this file out of version control.
-
-        ```bash
-        openssl rand -hex 32 > powersync_admin_token
-        ```
-      </Tab>
-    </Tabs>
-  </Step>
-  <Step title="Add the Token to the Service">
-    In `service.yaml`, add a reference to the dashboard token under `api.tokens`. Keep any existing entries.
-
-    ```yaml service.yaml
-    api:
-      tokens:
-        - !env PS_DASHBOARD_TOKEN
-    ```
-
-    The Service reads the token value from `PS_DASHBOARD_TOKEN` when it starts.
-  </Step>
-  <Step title="Start the Dashboard">
-    Run the dashboard on the same Docker network as the Service. If your apps connect to a different URL than `http://localhost:8080`, set `POWERSYNC_CLIENT_URL` to the Service URL they use.
-
-    <Tabs>
-      <Tab title="Docker Compose">
-        Add the environment entry to your existing `powersync` service and add `dashboard` under `services`. Compose passes the same token to both containers.
-
-        <SelfHostedDashboardCompose />
-
-        Run this command to apply the Service configuration and start the dashboard:
-
-        ```bash
-        docker compose up -d powersync dashboard
-        ```
-      </Tab>
-      <Tab title="docker run">
-        Recreate the Service container using your existing command with `-e PS_DASHBOARD_TOKEN="$(cat powersync_admin_token)"` before the image name. Then start the dashboard:
-
-        ```bash
-        docker run -d --name powersync-dashboard \
-          --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges \
-          --network powersync-network \
-          -p 127.0.0.1:8090:8080 \
-          -e POWERSYNC_ADMIN_URL=http://powersync:8080 \
-          -e POWERSYNC_CLIENT_URL=http://localhost:8080 \
-          -e POWERSYNC_ADMIN_TOKEN_FILE=/run/secrets/powersync_admin_token \
-          -v "$PWD/powersync_admin_token:/run/secrets/powersync_admin_token:ro" \
-          powersync/powersync-dashboard:latest
+        powersync docker configure --dashboard
         ```
 
-        `--network` must be a network that the Service container is on. Docker's default `bridge` network doesn't resolve container names. For a Docker Compose project, the network is usually `<project>_default`. Run `docker network ls` to list networks.
-      </Tab>
-    </Tabs>
+        This works for a new stack and for a stack you configured earlier.
 
-    The container runs as an unprivileged user (UID 101). If you mount a token file, make it readable by this user.
+        The CLI generates an API token for the dashboard, saves it as `PS_DASHBOARD_TOKEN` in `docker/.env`, and adds it to `api.tokens` in `service.yaml`. If you run the command again, the CLI keeps the existing token. Keep `docker/.env` out of version control.
+      </Step>
+      <Step title="Start the Stack">
+        ```bash
+        powersync docker start
+        ```
 
-    In Kubernetes, use the Service's fully qualified name in `POWERSYNC_ADMIN_URL`, such as `http://powersync.<namespace>.svc.cluster.local:8080`, so the name resolves even if the Service doesn't exist yet when the dashboard starts. The container writes only to `/tmp`, so for a read-only root filesystem, set `readOnlyRootFilesystem: true` and mount an `emptyDir` volume at `/tmp`.
-  </Step>
-  <Step title="Open the Dashboard">
-    Go to `http://localhost:8090`. The dashboard starts even if the Service is not available yet, and it connects when the Service responds.
-  </Step>
-</Steps>
+        The dashboard now starts and stops with the stack.
+      </Step>
+      <Step title="Open the Dashboard">
+        Go to `http://localhost:8090`.
+      </Step>
+    </Steps>
+
+    To change the dashboard's port or the Service URLs it uses, set these variables in `docker/.env` and run `powersync docker start` again. If you leave a URL variable empty, the dashboard uses its default.
+
+    | Variable | Default | Description |
+    | --- | --- | --- |
+    | `PS_DASHBOARD_PORT` | `8090` | Host port for the dashboard. The stack binds it to `127.0.0.1`, so only your machine can reach the dashboard. |
+    | `PS_DASHBOARD_ADMIN_URL` | `http://powersync:8080` | Sets [`POWERSYNC_ADMIN_URL`](#configuration), the Service URL that the dashboard container uses to reach the Service API. |
+    | `PS_DASHBOARD_CLIENT_URL` | `http://localhost:8080` | Sets [`POWERSYNC_CLIENT_URL`](#configuration), the Service URL that your apps connect to. Sync Test connects to it from your browser. |
+
+    Both URL defaults use the port in `PS_PORT` if you set it.
+  </Tab>
+  <Tab title="Manual">
+    Use these steps if you run the Service with your own Docker Compose setup, with `docker run`, or in Kubernetes.
+
+    <Steps>
+      <Step title="Create a Token">
+        <Tabs>
+          <Tab title="Docker Compose">
+            Generate a token and save it as `PS_DASHBOARD_TOKEN` in the `.env` file next to `docker-compose.yaml`.
+
+            If `.env` already has a `PS_DASHBOARD_TOKEN` entry, use that value. Otherwise, run this command from the directory with `docker-compose.yaml`.
+
+            ```bash
+            token=$(openssl rand -hex 32) && printf '\nPS_DASHBOARD_TOKEN=%s\n' "$token" >> .env
+            ```
+          </Tab>
+          <Tab title="docker run">
+            Generate a token and save it in `powersync_admin_token`. Keep this file out of version control.
+
+            ```bash
+            openssl rand -hex 32 > powersync_admin_token
+            ```
+          </Tab>
+        </Tabs>
+      </Step>
+      <Step title="Add the Token to the Service">
+        In `service.yaml`, add a reference to the dashboard token under `api.tokens`. Keep any existing entries.
+
+        ```yaml service.yaml
+        api:
+          tokens:
+            - !env PS_DASHBOARD_TOKEN
+        ```
+
+        The Service reads the token value from `PS_DASHBOARD_TOKEN` when it starts.
+      </Step>
+      <Step title="Start the Dashboard">
+        Run the dashboard on the same Docker network as the Service. If your apps connect to a different URL than `http://localhost:8080`, set `POWERSYNC_CLIENT_URL` to the Service URL they use.
+
+        <Tabs>
+          <Tab title="Docker Compose">
+            Add the environment entry to your existing `powersync` service and add `dashboard` under `services`. Compose passes the same token to both containers.
+
+            <SelfHostedDashboardCompose />
+
+            Run this command to apply the Service configuration and start the dashboard:
+
+            ```bash
+            docker compose up -d powersync dashboard
+            ```
+          </Tab>
+          <Tab title="docker run">
+            Recreate the Service container using your existing command with `-e PS_DASHBOARD_TOKEN="$(cat powersync_admin_token)"` before the image name. Then start the dashboard:
+
+            ```bash
+            docker run -d --name powersync-dashboard \
+              --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges \
+              --network powersync-network \
+              -p 127.0.0.1:8090:8080 \
+              -e POWERSYNC_ADMIN_URL=http://powersync:8080 \
+              -e POWERSYNC_CLIENT_URL=http://localhost:8080 \
+              -e POWERSYNC_ADMIN_TOKEN_FILE=/run/secrets/powersync_admin_token \
+              -v "$PWD/powersync_admin_token:/run/secrets/powersync_admin_token:ro" \
+              powersync/powersync-dashboard:latest
+            ```
+
+            `--network` must be a network that the Service container is on. Docker's default `bridge` network doesn't resolve container names. For a Docker Compose project, the network is usually `<project>_default`. Run `docker network ls` to list networks.
+          </Tab>
+        </Tabs>
+
+        The container runs as an unprivileged user (UID 101). If you mount a token file, make it readable by this user.
+
+        In Kubernetes, use the Service's fully qualified name in `POWERSYNC_ADMIN_URL`, such as `http://powersync.<namespace>.svc.cluster.local:8080`, so the name resolves even if the Service doesn't exist yet when the dashboard starts. The container writes only to `/tmp`, so for a read-only root filesystem, set `readOnlyRootFilesystem: true` and mount an `emptyDir` volume at `/tmp`.
+      </Step>
+      <Step title="Open the Dashboard">
+        Go to `http://localhost:8090`. The dashboard starts even if the Service is not available yet, and it connects when the Service responds.
+      </Step>
+    </Steps>
+  </Tab>
+</Tabs>
 
 ## Configuration
 
@@ -146,7 +185,7 @@ For all the ways to update Sync Config, see [Update Sync Streams (Sync Config)](
 
 ## Troubleshooting
 
-- **The container exits at startup:** To see which setting caused the error, run `docker logs powersync-dashboard` for `docker run` or `docker compose logs dashboard` for Docker Compose.
+- **The container exits at startup:** To see which setting caused the error, run `docker logs powersync-dashboard` for `docker run` or `docker compose logs dashboard` for Docker Compose. For the CLI's Docker stack, run the Docker Compose command in `powersync/docker`.
 - **"Can't Reach the PowerSync Service":** The dashboard container can't connect to `POWERSYNC_ADMIN_URL`. Check that the container is on the Service's Docker network and that the URL is correct.
 
 ## Image Versions

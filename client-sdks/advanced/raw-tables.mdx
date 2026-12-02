@@ -323,6 +323,14 @@ pub fn app_schema() -> Schema {
 
 After adding raw tables to the schema, you're also responsible for creating them by executing the corresponding `CREATE TABLE` statement before `connect()`-ing the database.
 
+<Note>
+  If your raw table has its own triggers or foreign keys, use an upsert (\`INSERT ... ON CONFLICT(id) DO UPDATE SET) in the put statement instead.
+
+  `INSERT OR REPLACE` deletes the existing row and inserts a new one when a synced change updates it. This gives the row a new rowid, which runs `DELETE` and `INSERT` triggers instead of `UPDATE` triggers, and causes `ON DELETE CASCADE` foreign keys to delete any child rows.
+
+  Triggers used to [capture local writes](#capture-local-writes-with-triggers) are not affected. The client SDK ignores writes to `powersync_crud` while applying synced data.
+</Note>
+
 ### Capture Local Writes with Triggers
 
 PowerSync uses an internal SQLite table to collect local writes. For PowerSync-managed views, a trigger for insertions, updates and deletions automatically forwards local mutations into this table. When using raw tables, defining those triggers is your responsibility.
@@ -523,6 +531,7 @@ Raw tables support advanced table constraints including foreign keys. When enabl
 1. While PowerSync will always apply synced data in a transaction, there is no way to control the order in which rows get applied. For this reason, foreign keys need to be configured with `DEFERRABLE INITIALLY DEFERRED`.
 2. When using [stream priorities](/sync/streams/prioritized-sync), you need to ensure you don't have foreign keys from high-priority rows to lower-priority data. PowerSync applies data in one transaction per priority, so these foreign keys would not work.
 3. As usual when using foreign keys, note that they need to be explicitly enabled with `pragma foreign_keys = on`.
+4. If a foreign key uses `ON DELETE CASCADE`, use an upsert in the `put` statement of the parent table. An `INSERT OR REPLACE` statement deletes the parent row before it inserts it again, so SQLite deletes the child rows on every synced change to the parent row.
 
 ## Local-Only Columns
 

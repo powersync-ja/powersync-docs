@@ -1,0 +1,59 @@
+```rust src/authenticator.rs
+// Requires powersync 0.2.0 or later.
+// Uses the async-trait crate: cargo add async-trait
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use powersync::error::PowerSyncError;
+use powersync::{Authenticator, PowerSyncDatabase, SyncOptions};
+
+/// Connects `db` to your PowerSync instance with this authenticator.
+pub async fn connect(db: &PowerSyncDatabase) {
+    // To upload local writes, use SyncOptions::new(...) and also pass your mutation uploader:
+    // https://docs.powersync.com/configuration/app-backend/client-side-integration#mutation-uploader
+    db.connect(SyncOptions::download_only(
+        "[Your PowerSync instance URL or self-hosted endpoint]",
+        MyAuthenticator::default(),
+    ))
+    .await;
+}
+
+/// Provides the token that the SDK sends to your PowerSync instance. The token is cached until it is rejected.
+#[derive(Clone, Default)]
+pub struct MyAuthenticator {
+    token: Arc<Mutex<Option<Arc<String>>>>,
+}
+
+impl MyAuthenticator {
+    /// Replace this with your auth provider's token retrieval. See https://docs.powersync.com/configuration/auth/overview
+    /// Supabase and Firebase tokens can be used as they are:
+    /// - https://docs.powersync.com/configuration/auth/supabase-auth
+    /// - https://docs.powersync.com/configuration/auth/firebase-auth
+    /// To get started without an auth provider, use a development token:
+    /// https://docs.powersync.com/configuration/auth/development-tokens
+    async fn fetch_auth_token(&self) -> Result<String, PowerSyncError> {
+        Ok("An authentication token".to_string())
+    }
+}
+
+#[async_trait]
+impl Authenticator for MyAuthenticator {
+    async fn resolve_credentials(&self) -> Result<Arc<String>, PowerSyncError> {
+        if let Some(token) = self.token.lock().unwrap().clone() {
+            return Ok(token);
+        }
+        let token = Arc::new(self.fetch_auth_token().await?);
+        *self.token.lock().unwrap() = Some(token.clone());
+        Ok(token)
+    }
+
+    /// The SDK calls this before the token expires and when the PowerSync Service rejects it, and the next
+    /// `resolve_credentials()` call must return a new token. This cache suits a token that you request from your
+    /// backend. If `fetch_auth_token()` returns a token that your auth library stores and refreshes, such as a Supabase
+    /// session, you can return that token without this cache and ask the library to refresh it here instead. See
+    /// https://docs.powersync.com/configuration/app-backend/client-side-integration#when-resolvecredentials-is-called
+    fn invalidate_credentials(&self) {
+        *self.token.lock().unwrap() = None;
+    }
+}
+```

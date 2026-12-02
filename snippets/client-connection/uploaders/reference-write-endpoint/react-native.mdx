@@ -1,13 +1,16 @@
-```typescript PowerSyncConnector.ts
-import type { AbstractPowerSyncDatabase, CrudTransaction, PowerSyncBackendConnector } from '@powersync/web';
-
+```typescript PowerSyncUploader.ts
 // Uploads local writes to the PowerSync reference write endpoint, one transaction per request.
+// Requires @powersync/react-native 2.4.0 or later.
 // Set up the write endpoint: https://docs.powersync.com/handling-writes/write-path/reference-write-implementation
 // If your backend has a different API, change the request and response handling in postTransaction() to match it,
-// or have a coding agent write uploadData() for your API:
+// or have a coding agent write the uploader for your API:
 // https://docs.powersync.com/handling-writes/write-path/existing-api#prompt-for-your-coding-agent
-// For several transactions per request and client-side backoff, see the full reference connector:
-// https://github.com/powersync-ja/powersync-reference-write-implementation/blob/main/example-client/src/PowersyncConnector.singlefile.ts
+// For several transactions per request and client-side backoff, see the full reference uploader:
+// https://github.com/powersync-ja/powersync-reference-write-implementation/blob/main/example-client/src/PowerSyncUploader.singlefile.ts
+import type { Authenticator, CommonPowerSyncDatabase, CrudTransaction, MutationUploader } from '@powersync/react-native';
+
+// The authenticator from your read setup.
+import { MyAuthenticator } from './PowerSyncAuthenticator';
 
 /** Base URL of the write endpoint. On a phone or emulator, `localhost` refers to the device itself. */
 const BACKEND_URL = 'http://localhost:6060';
@@ -15,14 +18,28 @@ const BACKEND_URL = 'http://localhost:6060';
 /** Abort a write endpoint request after this many milliseconds. */
 const REQUEST_TIMEOUT_MS = 30_000;
 
-export class MyBackendConnector implements PowerSyncBackendConnector {
-  private authToken: string | null = null;
+/**
+ * Connects `db` with the authenticator and this uploader. Use this instead of the connect() in your
+ * authenticator file, and delete that one.
+ */
+export async function connect(db: CommonPowerSyncDatabase) {
+  const authenticator = new MyAuthenticator();
+  await db.connect({
+    powerSyncEndpoint: '[Your PowerSync instance URL or self-hosted endpoint]',
+    authenticator,
+    upload: new MyMutationUploader({ authenticator }).upload
+  });
+}
 
-  async fetchCredentials() {
-    return {
-      endpoint: '[Your PowerSync instance URL or self-hosted endpoint]',
-      token: await this.getAuthToken()
-    };
+export class MyMutationUploader {
+  private readonly authenticator: Authenticator;
+
+  /**
+   * @param authenticator Supplies the token for write endpoint requests. The write endpoint accepts the same JWTs
+   * as your PowerSync instance, so this is the same authenticator that you connect with.
+   */
+  constructor({ authenticator }: { authenticator: Authenticator }) {
+    this.authenticator = authenticator;
   }
 
   /**
@@ -31,7 +48,7 @@ export class MyBackendConnector implements PowerSyncBackendConnector {
    * and the SDK retries after a delay.
    * See https://docs.powersync.com/configuration/app-backend/client-side-integration#when-uploaddata-is-called
    */
-  async uploadData(database: AbstractPowerSyncDatabase): Promise<void> {
+  readonly upload: MutationUploader = async ({ database }) => {
     const transaction = await database.getNextCrudTransaction();
     if (!transaction) {
       return;
@@ -43,7 +60,7 @@ export class MyBackendConnector implements PowerSyncBackendConnector {
     } catch (error) {
       // Network errors, timeouts and non-2xx responses.
       if (error instanceof AuthenticationError) {
-        this.authToken = null; // Fetch a new token before the next attempt.
+        this.authenticator.invalidateCredentials?.(); // Fetch a new token before the next attempt.
       }
       throw error;
     }
@@ -62,7 +79,7 @@ export class MyBackendConnector implements PowerSyncBackendConnector {
     // Success, a fatal error that the write endpoint already handled (for example, with a dead-letter hook),
     // or a fatal error that onFatalTransaction() chose to discard.
     await transaction.complete();
-  }
+  };
 
   /**
    * Called for fatal errors that the write endpoint leaves to the client. 'retain' keeps the transaction queued,
@@ -76,30 +93,6 @@ export class MyBackendConnector implements PowerSyncBackendConnector {
   ): Promise<'retain' | 'complete'> {
     console.error('Transaction needs client handling:', result.failed_operation.error_code, result.message);
     return 'retain';
-  }
-
-  /**
-   * Returns the token for sync and for the write endpoint, which accepts the same JWTs as your PowerSync instance.
-   * The token is cached until the write endpoint rejects it. If your auth provider's SDK refreshes sessions itself,
-   * return `this.fetchAuthToken()` directly instead.
-   */
-  private async getAuthToken(): Promise<string> {
-    if (!this.authToken) {
-      this.authToken = await this.fetchAuthToken();
-    }
-    return this.authToken;
-  }
-
-  /**
-   * Replace this with your auth provider's token retrieval. See https://docs.powersync.com/configuration/auth/overview
-   * Supabase and Firebase tokens can be used as they are:
-   * - https://docs.powersync.com/configuration/auth/supabase-auth
-   * - https://docs.powersync.com/configuration/auth/firebase-auth
-   * To use a development token with the write endpoint, see
-   * https://github.com/powersync-ja/powersync-reference-write-implementation/blob/main/docs/auth/development-tokens.md
-   */
-  private async fetchAuthToken(): Promise<string> {
-    return 'An authentication token';
   }
 
   /** Sends one transaction to POST /api/data and returns its result. */
@@ -119,15 +112,23 @@ export class MyBackendConnector implements PowerSyncBackendConnector {
       ]
     };
 
-    const response = await fetch(`${BACKEND_URL}/api/data`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${await this.getAuthToken()}`
-      },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
-    });
+    // Older React Native versions and React Native's type definitions lack AbortSignal.timeout(), so use a timer.
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    let response: Response;
+    try {
+      response = await fetch(`${BACKEND_URL}/api/data`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${await this.authenticator.resolveCredentials({})}`
+        },
+        body: JSON.stringify(body),
+        signal: controller.signal
+      });
+    } finally {
+      clearTimeout(timeout);
+    }
 
     if (!response.ok) {
       // Every non-2xx response from the write endpoint has the shape { message }.
@@ -147,7 +148,7 @@ export class MyBackendConnector implements PowerSyncBackendConnector {
 }
 
 // Response types from the write endpoint's OpenAPI spec:
-// https://github.com/powersync-ja/powersync-reference-write-implementation/blob/main/backend/shared/powersync-reference-write-api.openapi.yaml
+// https://github.com/powersync-ja/powersync-reference-write-implementation/blob/main/backend/shared/powersync-reference-write-endpoint.openapi.yaml
 
 interface FatalResult {
   status: 'fatal_error';

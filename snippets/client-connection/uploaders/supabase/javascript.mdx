@@ -1,7 +1,6 @@
-```javascript PowerSyncConnector.js
-import { BaseObserver, UpdateType } from '@powersync/web';
-
-import { createClient } from '@supabase/supabase-js';
+```javascript SupabaseUploader.js
+// Requires @powersync/web 2.6.0 or later.
+import { UpdateType } from '@powersync/web';
 
 /// Postgres Response codes that we cannot recover from by retrying.
 const FATAL_RESPONSE_CODES = [
@@ -15,71 +14,22 @@ const FATAL_RESPONSE_CODES = [
   new RegExp('^42501$')
 ];
 
-export class SupabaseConnector extends BaseObserver {
-  constructor() {
-    super();
-    this.config = {
-      supabaseUrl: import.meta.env.VITE_SUPABASE_URL,
-      powersyncUrl: import.meta.env.VITE_POWERSYNC_URL,
-      supabaseAnonKey: import.meta.env.VITE_SUPABASE_ANON_KEY
-    };
-
-    this.client = createClient(this.config.supabaseUrl, this.config.supabaseAnonKey, {
-      auth: {
-        persistSession: true
-      }
-    });
-    this.currentSession = null;
-    this.ready = false;
+// Uploads local writes to Supabase through PostgREST, as the signed-in user, so your RLS policies apply.
+// Pass it the Supabase client from your SupabaseAuthenticator, and connect with:
+//   await db.connect({
+//     powerSyncEndpoint: authenticator.config.powersyncUrl,
+//     authenticator,
+//     upload: new SupabaseUploader(authenticator.client).upload
+//   });
+export class SupabaseUploader {
+  constructor(client) {
+    this.client = client;
+    // connect() passes upload() to the SDK on its own, so bind it to this uploader.
+    this.upload = this.upload.bind(this);
   }
 
-  async init() {
-    if (this.ready) {
-      return;
-    }
-
-    const sessionResponse = await this.client.auth.getSession();
-    this.updateSession(sessionResponse.data.session);
-
-    this.ready = true;
-    this.iterateListeners((cb) => cb.initialized?.());
-  }
-
-  async login(username, password) {
-    const {
-      data: { session },
-      error
-    } = await this.client.auth.signInWithPassword({
-      email: username,
-      password: password
-    });
-
-    if (error) {
-      throw error;
-    }
-
-    this.updateSession(session);
-  }
-
-  async fetchCredentials() {
-    const {
-      data: { session },
-      error
-    } = await this.client.auth.getSession();
-
-    if (!session || error) {
-      throw new Error(`Could not fetch Supabase credentials: ${error}`);
-    }
-
-    console.debug('session expires at', session.expires_at);
-
-    return {
-      endpoint: this.config.powersyncUrl,
-      token: session.access_token ?? ''
-    };
-  }
-
-  async uploadData(database) {
+  /** Uploads the oldest queued transaction. Throwing keeps it queued, and the SDK retries after a delay. */
+  async upload({ database }) {
     const transaction = await database.getNextCrudTransaction();
 
     if (!transaction) {
@@ -135,14 +85,6 @@ export class SupabaseConnector extends BaseObserver {
         throw ex;
       }
     }
-  }
-
-  updateSession(session) {
-    this.currentSession = session;
-    if (!session) {
-      return;
-    }
-    this.iterateListeners((cb) => cb.sessionStarted?.(session));
   }
 }
 ```

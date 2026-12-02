@@ -1,9 +1,8 @@
-```swift PowerSyncConnector.swift
+```swift SupabaseUploader.swift
+// Requires PowerSync Swift SDK 1.17.0 or later.
 import AnyCodable
-import Auth
 import PowerSync
 import Supabase
-import SwiftUI
 
 private enum PostgresFatalCodes {
     /// Postgres Response codes that we cannot recover from by retrying.
@@ -38,62 +37,23 @@ private enum PostgresFatalCodes {
     }
 }
 
-@Observable
-@MainActor // _session is mutable, limiting to the MainActor satisfies Sendable constraints
-final class SupabaseConnector: PowerSyncBackendConnectorProtocol {
-    let powerSyncEndpoint: String = Secrets.powerSyncEndpoint
-    let client: SupabaseClient = .init(
-        supabaseURL: Secrets.supabaseURL,
-        supabaseKey: Secrets.supabaseAnonKey,
-    )
-    private(set) var session: Session?
-    private var errorCode: String?
+// Uploads local writes to Supabase through PostgREST, as the signed-in user, so your RLS policies apply.
+// Pass it the Supabase client from your SupabaseAuthenticator, and connect with:
+//   try await db.connect(
+//       endpoint: authenticator.powerSyncEndpoint,
+//       authenticator: authenticator,
+//       mutationUploader: SupabaseUploader(client: authenticator.client).upload,
+//       options: ConnectOptions()
+//   )
+final class SupabaseUploader: Sendable {
+    private let client: SupabaseClient
 
-    @ObservationIgnored
-    private var observeAuthStateChangesTask: Task<Void, Error>?
-
-    init() {
-        session = client.auth.currentSession
-        observeAuthStateChangesTask = Task { [weak self] in
-            guard let self = self else { return }
-
-            for await (event, session) in self.client.auth.authStateChanges {
-                guard [.initialSession, .signedIn, .signedOut].contains(event) else { throw AuthError.sessionMissing }
-
-                self.session = session
-            }
-        }
+    init(client: SupabaseClient) {
+        self.client = client
     }
 
-    var currentUserID: String {
-        guard let id = session?.user.id else {
-            preconditionFailure("Required session.")
-        }
-
-        return id.uuidString.lowercased()
-    }
-
-    func getStorageBucket() -> StorageFileApi? {
-        guard let bucket = Secrets.supabaseStorageBucket else {
-            return nil
-        }
-        
-        return client.storage.from(bucket)       
-    }
-
-    func fetchCredentials() async throws -> PowerSyncCredentials? {
-        session = try await client.auth.session
-
-        if session == nil {
-            throw AuthError.sessionMissing
-        }
-
-        let token = session!.accessToken
-
-        return PowerSyncCredentials(endpoint: powerSyncEndpoint, token: token)
-    }
-
-    func uploadData(database: PowerSyncDatabaseProtocol) async throws {
+    /// Uploads the oldest queued transaction. Throwing keeps it queued, and the SDK retries after a delay.
+    func upload(database: PowerSyncDatabaseProtocol) async throws {
         guard let transaction = try await database.getNextCrudTransaction() else { return }
 
         var lastEntry: CrudEntry?
@@ -138,10 +98,6 @@ final class SupabaseConnector: PowerSyncBackendConnectorProtocol {
             print("Data upload error - retrying last entry: \(lastEntry!), \(error)")
             throw error
         }
-    }
-
-    deinit {
-        observeAuthStateChangesTask?.cancel()
     }
 }
 ```

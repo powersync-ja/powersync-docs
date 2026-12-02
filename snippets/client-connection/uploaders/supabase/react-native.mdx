@@ -1,10 +1,7 @@
-```typescript PowerSyncConnector.ts
-import { UpdateType, type CommonPowerSyncDatabase, type CrudEntry, type PowerSyncBackendConnector, type PowerSyncCredentials } from '@powersync/react-native';
-
-import { SupabaseClient, createClient } from '@supabase/supabase-js';
-import { AppConfig } from './AppConfig';
-import { SupabaseStorageAdapter } from '../storage/SupabaseStorageAdapter';
-import { System } from '../powersync/system';
+```typescript SupabaseUploader.ts
+// Requires @powersync/react-native 2.4.0 or later.
+import { UpdateType, type CrudEntry, type MutationUploader } from '@powersync/react-native';
+import { SupabaseClient } from '@supabase/supabase-js';
 
 /// Postgres Response codes that we cannot recover from by retrying.
 const FATAL_RESPONSE_CODES = [
@@ -18,58 +15,18 @@ const FATAL_RESPONSE_CODES = [
   new RegExp('^42501$')
 ];
 
-export class SupabaseConnector implements PowerSyncBackendConnector {
-  client: SupabaseClient;
-  storage: SupabaseStorageAdapter;
+// Uploads local writes to Supabase through PostgREST, as the signed-in user, so your RLS policies apply.
+// Pass it the Supabase client from your SupabaseAuthenticator, and connect with:
+//   await db.connect({
+//     powerSyncEndpoint: AppConfig.powersyncUrl,
+//     authenticator,
+//     upload: new SupabaseUploader(authenticator.client).upload
+//   });
+export class SupabaseUploader {
+  constructor(private readonly client: SupabaseClient) {}
 
-  constructor(protected system: System) {
-    this.client = createClient(AppConfig.supabaseUrl, AppConfig.supabaseAnonKey, {
-      auth: {
-        persistSession: true,
-        storage: this.system.kvStorage
-      }
-    });
-    this.storage = new SupabaseStorageAdapter({ client: this.client });
-  }
-
-  async login(username: string, password: string) {
-    const { error } = await this.client.auth.signInWithPassword({
-      email: username,
-      password: password
-    });
-
-    if (error) {
-      throw error;
-    }
-  }
-
-  async userId() {
-    const {
-      data: { session },
-    } = await this.client.auth.getSession();
-
-    return session?.user.id;
-  }
-
-  async fetchCredentials() {
-    const {
-      data: { session },
-      error
-    } = await this.client.auth.getSession();
-
-    if (!session || error) {
-      throw new Error(`Could not fetch Supabase credentials: ${error}`);
-    }
-
-    console.debug('session expires at', session.expires_at);
-
-    return {
-      endpoint: AppConfig.powersyncUrl,
-      token: session.access_token ?? ''
-    } satisfies PowerSyncCredentials;
-  }
-
-  async uploadData(database: CommonPowerSyncDatabase): Promise<void> {
+  /** Uploads the oldest queued transaction. Throwing keeps it queued, and the SDK retries after a delay. */
+  readonly upload: MutationUploader = async ({ database }) => {
     const transaction = await database.getNextCrudTransaction();
 
     if (!transaction) {
@@ -91,7 +48,7 @@ export class SupabaseConnector implements PowerSyncBackendConnector {
             result = await table.upsert(record);
             break;
           case UpdateType.PATCH:
-            result = await table.update(op.opData).eq('id', op.id);
+            result = await table.update(op.opData ?? {}).eq('id', op.id);
             break;
           case UpdateType.DELETE:
             result = await table.delete().eq('id', op.id);
@@ -125,6 +82,6 @@ export class SupabaseConnector implements PowerSyncBackendConnector {
         throw ex;
       }
     }
-  }
+  };
 }
 ```

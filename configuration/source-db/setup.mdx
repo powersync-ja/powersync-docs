@@ -642,7 +642,7 @@ SQL Server Express and Web editions don't support CDC, so PowerSync can't replic
 - Wildcard table names (`%`) are not supported. Every replicated table must be listed by name in your Sync Streams.
 - Views can't be replicated, because CDC captures only tables. If your Sync Streams reference a view, replication stops with [`PSYNC_S1602`](/debugging/error-codes#psync_s16xx-mssql-replication-issues). Sync the underlying tables instead.
 - CDC records computed columns (persisted or not) as `NULL`. The initial snapshot reads the real value, but every later insert or update replicates `NULL`. Leave computed columns out of your Sync Streams, or write the value to a normal column.
-- Tables with a single-column primary key are copied in resumable batches during the initial snapshot. Other tables (composite keys or no primary key) are copied in one pass, which starts again from the beginning if the PowerSync Service restarts mid-copy.
+- PowerSync copies tables with a single-column primary key in resumable batches during the initial snapshot. It copies other tables (composite keys or no primary key) in one pass, which restarts from the beginning if the Service restarts mid-copy.
 
 ### Database Setup Requirements
 
@@ -675,8 +675,9 @@ Create a database user for PowerSync with the following permissions:
 - Read permissions on the replicated tables
 - `cdc_reader` role (grants access to CDC changetables and functions)
 - `SELECT` permission on the CDC schema (grants access to CDC metadata tables)
-- `VIEW DATABASE PERFORMANCE STATE` (SQL Server and Azure SQL)
-- `VIEW SERVER PERFORMANCE STATE` (SQL Server only)
+- `VIEW DATABASE PERFORMANCE STATE` (SQL Server 2022+ and Azure SQL)
+- `VIEW SERVER PERFORMANCE STATE` (SQL Server 2022+ only)
+- `VIEW SERVER STATE` instead of both of the above (SQL Server 2019 only)
 
 Create the login for the user first. This is done on the server / master database level:
 
@@ -731,6 +732,8 @@ END
 
 <Info>
   For Azure SQL Database, the `VIEW SERVER PERFORMANCE STATE` permission is not available and not required. Only `VIEW DATABASE PERFORMANCE STATE` is needed.
+
+  SQL Server 2019 doesn't have the `PERFORMANCE STATE` permissions, which were added in SQL Server 2022, so both `GRANT` statements above fail. On SQL Server 2019, run `GRANT VIEW SERVER STATE TO [powersync_user];` in the `master` database instead. It covers both views that PowerSync reads, `sys.dm_db_log_stats` and `sys.dm_db_partition_stats`.
 </Info>
 
 #### 3. Create the PowerSync Checkpoints Table

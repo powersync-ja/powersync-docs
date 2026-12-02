@@ -1,17 +1,18 @@
-```kotlin PowerSync.kt
+```kotlin PowerSyncUploader.kt
 // Uploads local writes to the PowerSync reference write endpoint, one transaction per request.
+// Requires PowerSync Kotlin SDK 1.16.0 or later.
 // Set up the write endpoint: https://docs.powersync.com/handling-writes/write-path/reference-write-implementation
 // If your backend has a different API, change the request and response handling in postTransaction() to match it,
-// or have a coding agent write uploadData() for your API:
+// or have a coding agent write the uploader for your API:
 // https://docs.powersync.com/handling-writes/write-path/existing-api#prompt-for-your-coding-agent
-// For several transactions per request and client-side backoff, see the full reference connector:
-// https://github.com/powersync-ja/powersync-reference-write-implementation/blob/main/example-client/src/PowersyncConnector.singlefile.ts
+// For several transactions per request and client-side backoff, see the full reference uploader:
+// https://github.com/powersync-ja/powersync-reference-write-implementation/blob/main/example-client/src/PowerSyncUploader.singlefile.ts
 //
 // Uses the Ktor client and kotlinx.serialization JSON, which the PowerSync SDK already builds on. Add
 // them to your module if they are not there yet: https://ktor.io/docs/client-engines.html
 import com.powersync.PowerSyncDatabase
-import com.powersync.connectors.PowerSyncBackendConnector
-import com.powersync.connectors.PowerSyncCredentials
+import com.powersync.connectors.Authenticator
+import com.powersync.connectors.MutationUploader
 import com.powersync.db.crud.CrudTransaction
 import io.ktor.client.HttpClient
 import io.ktor.client.request.bearerAuth
@@ -40,17 +41,28 @@ private const val BACKEND_URL = "http://localhost:6060"
 /** Abort a write endpoint request after this many milliseconds. */
 private const val REQUEST_TIMEOUT_MS = 30_000L
 
-open class MyBackendConnector(
-    private val httpClient: HttpClient = HttpClient(),
-) : PowerSyncBackendConnector() {
-    private var authToken: String? = null
+/**
+ * Connects `db` with the authenticator and this uploader. Use this instead of the connect() in your
+ * authenticator file, and delete that one.
+ */
+suspend fun connect(db: PowerSyncDatabase) {
+    // MyAuthenticator is the authenticator from your read setup.
+    val authenticator = MyAuthenticator()
+    db.connect(
+        endpoint = "[Your PowerSync instance URL or self-hosted endpoint]",
+        authenticator = authenticator,
+        uploader = MyMutationUploader(authenticator),
+    )
+}
 
-    override suspend fun fetchCredentials(): PowerSyncCredentials? {
-        return PowerSyncCredentials(
-            endpoint = "[Your PowerSync instance URL or self-hosted endpoint]",
-            token = getAuthToken(),
-        )
-    }
+/**
+ * @param authenticator Supplies the token for write endpoint requests. The write endpoint accepts the same JWTs
+ * as your PowerSync instance, so this is the same authenticator that you connect with.
+ */
+open class MyMutationUploader(
+    private val authenticator: Authenticator,
+    private val httpClient: HttpClient = HttpClient(),
+) : MutationUploader {
 
     /**
      * Uploads the oldest queued transaction. The SDK calls this after local writes, on (re)connect and on
@@ -58,14 +70,14 @@ open class MyBackendConnector(
      * and the SDK retries after a delay.
      * See https://docs.powersync.com/configuration/app-backend/client-side-integration#when-uploaddata-is-called
      */
-    override suspend fun uploadData(database: PowerSyncDatabase) {
-        val transaction = database.getNextCrudTransaction() ?: return
+    override suspend fun uploadMutations(onDatabase: PowerSyncDatabase) {
+        val transaction = onDatabase.getNextCrudTransaction() ?: return
 
         val result = try {
             postTransaction(transaction)
         } catch (e: AuthenticationException) {
             // Fetch a new token before the next attempt.
-            authToken = null
+            authenticator.invalidateCredentials()
             throw e
         }
 
@@ -97,26 +109,9 @@ open class MyBackendConnector(
     }
 
     /**
-     * Returns the token for sync and for the write endpoint, which accepts the same JWTs as your PowerSync instance.
-     * The token is cached until the write endpoint rejects it. If your auth provider's SDK refreshes sessions itself,
-     * return fetchAuthToken() directly instead.
-     */
-    private suspend fun getAuthToken(): String = authToken ?: fetchAuthToken().also { authToken = it }
-
-    /**
-     * Replace this with your auth provider's token retrieval. See https://docs.powersync.com/configuration/auth/overview
-     * Supabase and Firebase tokens can be used as they are:
-     * - https://docs.powersync.com/configuration/auth/supabase-auth
-     * - https://docs.powersync.com/configuration/auth/firebase-auth
-     * To use a development token with the write endpoint, see
-     * https://github.com/powersync-ja/powersync-reference-write-implementation/blob/main/docs/auth/development-tokens.md
-     */
-    private suspend fun fetchAuthToken(): String = "An authentication token"
-
-    /**
      * Sends one transaction to POST /api/data and returns its result. The request and response shapes are defined
      * by the write endpoint's OpenAPI spec:
-     * https://github.com/powersync-ja/powersync-reference-write-implementation/blob/main/backend/shared/powersync-reference-write-api.openapi.yaml
+     * https://github.com/powersync-ja/powersync-reference-write-implementation/blob/main/backend/shared/powersync-reference-write-endpoint.openapi.yaml
      */
     private suspend fun postTransaction(transaction: CrudTransaction): JsonObject {
         val body = buildJsonObject {
@@ -147,7 +142,7 @@ open class MyBackendConnector(
         val response = withTimeoutOrNull(REQUEST_TIMEOUT_MS) {
             httpClient.post("$BACKEND_URL/api/data") {
                 contentType(ContentType.Application.Json)
-                bearerAuth(getAuthToken())
+                bearerAuth(authenticator.resolveCredentials())
                 setBody(body.toString())
             }
         } ?: throw Exception("Write endpoint request timed out")

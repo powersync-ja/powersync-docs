@@ -62,6 +62,15 @@ Every `[Divergence]` title ends with `(<repo> #<PR number>)`, and the body links
 
 Then index every open PR in `powersync-ja/powersync-docs`, drafts included, with `list_pull_requests` (state `open`, `perPage` 50, paginating until exhausted). Record each PR's number, its author, and the source PR references in its title and body. A reference is a link such as `https://github.com/powersync-ja/powersync-service/pull/898` or a form such as `powersync-service#898`. If the list doesn't include a PR's body, read it with `pull_request_read` (method `get`). Engineers often open the docs PR before the source PR merges, so Step 5 checks this index before it files anything.
 
+Also record the files each open docs PR changes. A docs PR often covers a change without linking its source PR, and Step 5 matches on these files. Fetch each PR into your local docs clone and list them:
+
+```
+git fetch --depth=200 origin main pull/<number>/head:docs-pr-<number>
+git diff --name-only origin/main...docs-pr-<number>
+```
+
+If git can't find a merge base, fetch with a larger depth. If that still fails, list that PR's files with `pull_request_read` (method `get_files`, `perPage` 100, paginating until exhausted), and in Step 5 read its diff with method `get_diff`. Large PRs change more than 100 files, so a single page isn't enough.
+
 ## Step 2: Collect Candidate PRs
 
 From each scanned repo, take every PR that is either:
@@ -177,7 +186,7 @@ Assign the author of the source PR to the issue, but only if they're a member of
 An open docs PR addresses the change if either of these holds:
 
 - Its title or body references the source PR. Your Step 1 docs PR index has these references.
-- Its diff changes a page from your Step 4 items to reflect this change. To check, fetch the changed files of each open docs PR with `pull_request_read` (method `get_files`). For any PR that touches one of those pages, or a snippet one of them includes, read its diff (method `get_diff`). A PR that edits the same page for an unrelated reason doesn't count.
+- Its diff changes a page from your Step 4 items to reflect this change. Look up each Step 4 page, and each snippet it includes, in the file lists from Step 1. For every open docs PR that changes one of them, read the diff of those files with `git diff origin/main...docs-pr-<number> -- <path>`. Judge from the diff, not from the PR's title or description: a PR titled for one change often covers others. A PR that edits the same page only for an unrelated reason doesn't count.
 
 If a docs PR addresses the change, don't file an issue and don't assign anyone. Compare its diff with your Step 4 items:
 
@@ -212,6 +221,6 @@ For each open issue in your issue index, pull every source PR URL from its body 
 
 ## Finish
 
-Skip repos with no qualifying PRs silently. Name each docs PR that already addressed a change, and say whether you commented on it. End every run with:
+Skip repos with no qualifying PRs silently. Name each docs PR that already addressed a change, and say whether you commented on it. For each issue you filed, name every open docs PR that changes one of its pages, and say why it doesn't address the change. End every run with:
 
 `repos scanned · PRs reviewed · docs issues created · covered by open docs PRs · related-PR comments posted · docs PR comments posted · status updates posted`

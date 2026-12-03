@@ -1,0 +1,39 @@
+```javascript
+import { mkdir } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
+import { PowerSyncDatabase } from '@powersync/node';
+import SQLite from 'better-sqlite3';
+
+const PAGE_SIZE = 16_384;
+
+function setPageSize(directory, filename) {
+  const sqlite = new SQLite(join(directory, filename));
+  try {
+    if (sqlite.pragma('page_size', { simple: true }) === PAGE_SIZE) return;
+
+    if (sqlite.pragma('journal_mode', { simple: true }) === 'wal') {
+      const mode = sqlite.pragma('journal_mode = DELETE', { simple: true });
+      if (mode !== 'delete') {
+        throw new Error('Could not switch SQLite out of WAL mode.');
+      }
+    }
+    sqlite.pragma(`page_size = ${PAGE_SIZE}`);
+    sqlite.exec('VACUUM');
+    if (sqlite.pragma('page_size', { simple: true }) !== PAGE_SIZE) {
+      throw new Error('SQLite did not adopt 16 KiB pages.');
+    }
+  } finally {
+    sqlite.close();
+  }
+}
+
+const dbLocation = resolve('path/to/database');
+const dbFilename = 'powersync.sqlite';
+await mkdir(dbLocation, { recursive: true });
+setPageSize(dbLocation, dbFilename);
+
+const db = new PowerSyncDatabase({
+  schema,
+  database: { dbFilename, dbLocation },
+});
+```

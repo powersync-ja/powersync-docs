@@ -164,10 +164,10 @@ Body:
 
 ### Assign the Source PR's Author
 
-Assign the author of the source PR to the issue, but only if they belong to the `powersync-ja/maintainers` GitHub team. Never assign external contributors or bots.
+Assign the author of the source PR to the issue, but only if they're a member of the `powersync-ja` organization. Never assign external contributors or bots.
 
-- Check membership with the GitHub tool `mcp__github__get_team_members` (org `powersync-ja`, team slug `maintainers`). Load it with `ToolSearch`. Fetch the member list once per run, before the first assignment, and compare each PR author's login against it.
-- The team is secret. If the tool returns an error or an empty list, assign no one this run and say so in the run summary. Don't use `gh` for this check, because it isn't authenticated in this sandbox.
+- Check membership with the source PR's `author_association`, which `pull_request_read` (method `get`) returns. Assign the author only if it's `MEMBER` or `OWNER`, and the author isn't a bot.
+- Don't look up team membership. The sandbox only allows repository-scoped GitHub endpoints, so organization and team lookups fail.
 - When you file a new issue, set the author as its assignee.
 - When you comment on an existing issue, add the author to its assignees. Keep everyone already assigned.
 - If an assignment fails, note it in the run summary and carry on.

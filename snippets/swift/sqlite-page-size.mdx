@@ -1,0 +1,54 @@
+Pass an absolute path so the SQLite connection and PowerSync resolve the same file.
+
+For a new sqlite file, pass `initialStatements: ["PRAGMA page_size = 16384"]` to `PowerSyncDatabase`. This sets the size before the SDK enables WAL on the new file. If there was already a sqlite file, you can instead add the following:
+
+```swift
+import Foundation
+import PowerSync
+import SQLite3
+
+func setPageSize(at path: String) throws {
+    var handle: OpaquePointer?
+    let result = sqlite3_open(path, &handle)
+    defer { sqlite3_close(handle) }
+
+    func error() -> NSError {
+        let message = handle.map { String(cString: sqlite3_errmsg($0)) } ?? "Could not open SQLite."
+        return NSError(domain: "SQLite", code: Int(sqlite3_errcode(handle)),
+                       userInfo: [NSLocalizedDescriptionKey: message])
+    }
+
+    guard result == SQLITE_OK else { throw error() }
+
+    func scalar(_ sql: String) throws -> String {
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(handle, sql, -1, &statement, nil) == SQLITE_OK else {
+            throw error()
+        }
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_step(statement) == SQLITE_ROW,
+              let value = sqlite3_column_text(statement, 0) else { throw error() }
+        return String(cString: value)
+    }
+
+    guard try scalar("PRAGMA page_size") != "16384" else { return }
+    if try scalar("PRAGMA journal_mode") == "wal" {
+        guard try scalar("PRAGMA journal_mode = DELETE") == "delete" else {
+            throw NSError(domain: "SQLite", code: Int(SQLITE_BUSY),
+                          userInfo: [NSLocalizedDescriptionKey: "Could not switch SQLite out of WAL mode."])
+        }
+    }
+    for sql in ["PRAGMA page_size = 16384", "VACUUM"] {
+        guard sqlite3_exec(handle, sql, nil, nil, nil) == SQLITE_OK else {
+            throw error()
+        }
+    }
+    guard try scalar("PRAGMA page_size") == "16384" else {
+        throw NSError(domain: "SQLite", code: Int(SQLITE_ERROR),
+                      userInfo: [NSLocalizedDescriptionKey: "SQLite did not adopt 16 KiB pages."])
+    }
+}
+
+try setPageSize(at: databasePath)
+let db = PowerSyncDatabase(schema: schema, dbFilename: databasePath)
+```

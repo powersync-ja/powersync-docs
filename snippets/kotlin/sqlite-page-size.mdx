@@ -1,0 +1,44 @@
+This example uses an Android `Context` to resolve the database name.
+
+```kotlin
+import android.content.Context
+import androidx.sqlite.driver.bundled.BundledSQLiteDriver
+import androidx.sqlite.execSQL
+import com.powersync.DatabaseDriverFactory
+import com.powersync.PowerSyncDatabase
+
+private const val PAGE_SIZE_16K = 16_384L
+
+private fun setPageSize(context: Context, databaseName: String) {
+    val file = context.getDatabasePath(databaseName)
+    file.parentFile?.mkdirs()
+
+    BundledSQLiteDriver().open(file.path).use { connection ->
+        fun pageSize(): Long = connection.prepare("PRAGMA page_size").use {
+            check(it.step())
+            it.getLong(0)
+        }
+        if (pageSize() == PAGE_SIZE_16K) return
+
+        val mode = connection.prepare("PRAGMA journal_mode").use {
+            check(it.step())
+            it.getText(0)
+        }
+        if (mode.equals("wal", ignoreCase = true)) {
+            connection.prepare("PRAGMA journal_mode = DELETE").use {
+                check(it.step() && it.getText(0).equals("delete", ignoreCase = true)) {
+                    "Could not switch SQLite out of WAL mode."
+                }
+            }
+        }
+
+        connection.execSQL("PRAGMA page_size = $PAGE_SIZE_16K")
+        connection.execSQL("VACUUM")
+        check(pageSize() == PAGE_SIZE_16K) { "SQLite did not adopt 16 KiB pages." }
+    }
+}
+
+val databaseName = "powersync.sqlite"
+setPageSize(context, databaseName)
+val db = PowerSyncDatabase(DatabaseDriverFactory(context), schema, databaseName)
+```

@@ -50,6 +50,22 @@ The copy of the row in `ps_oplog` may be newer than the one in `ps_data__<table>
 
 It is possible for different [buckets](/architecture/powersync-service#bucket-system) to include overlapping data (for example, if multiple buckets contain data from the same table). If rows with the same table and ID have been synced via multiple buckets, it may be present multiple times in `ps_oplog`, but only one will be preserved in the `ps_data__<table>` table (the one with the highest `op_id`).
 
+### Triggers on Internal Tables
+
+SQLite can't attach triggers to views, so triggers that react to changes in a table go on its `ps_data__<table>` table. Apps use these triggers, for example, to keep a [full-text search](/client-sdks/full-text-search) index up to date or to [delete related rows](/client-sdks/cascading-delete).
+
+The client SDK runs these triggers for local writes and for synced changes:
+
+| Change | Trigger that runs |
+| --- | --- |
+| A new row is inserted | `INSERT` |
+| An existing row is updated | `UPDATE`. The row keeps its `rowid`. |
+| A row is deleted | `DELETE` |
+
+{/* TODO: Add the minimum SDK versions that ship powersync-sqlite-core#236 and confirm the recursive_triggers versions (Dart 2.6.3, Kotlin 1.16.2, Swift 1.17.2, Rust 0.2.1) before publishing. */}
+
+Every client SDK also enables [`PRAGMA recursive_triggers`](https://www.sqlite.org/pragma.html#pragma_recursive_triggers). As a result, when a `REPLACE` statement replaces an existing row, SQLite runs the `DELETE` triggers for the old row and then the `INSERT` triggers for the new row. A trigger that writes to its own table can also run itself again.
+
 <Note>
   **Alternatives to JSON-based views:** [Managed tables](/client-sdks/advanced/performance-optimization#managed-views-vs-managed-tables) (beta) store data in SQLite columns for faster queries, and PowerSync still creates and migrates them. [Raw tables](/client-sdks/advanced/raw-tables) give you full control over the SQLite tables, for example to use foreign keys, but you have to create and migrate them yourself. To compare the options, see [Choosing a Table Type](/client-sdks/advanced/performance-optimization#choosing-a-table-type).
 </Note>

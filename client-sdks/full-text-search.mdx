@@ -129,6 +129,14 @@ SqliteMigration createFtsMigration(
 }
 ```
 
+The FTS table uses the same `rowid` as the PowerSync table, so the triggers find the matching FTS row by `rowid`. FTS5 can look up a row by `rowid` directly. A filter on an `UNINDEXED` column such as `id` scans the whole FTS table.
+
+The client SDK runs these triggers for local writes and for synced changes. When a synced change updates an existing row, the `UPDATE` trigger runs and the row keeps its `rowid`. For details, see [Triggers on Internal Tables](/architecture/client-architecture#triggers-on-internal-tables).
+
+<Note>
+  If your app used FTS with an older SDK version, its FTS tables can contain outdated rows. See [Repair Existing FTS Tables](#repair-existing-fts-tables).
+</Note>
+
 After this is run, you should have the following tables and triggers in your SQLite DB:
 
 <Frame caption="FTS tables and migrations">
@@ -180,12 +188,65 @@ Future<List> search(String searchTerm, String tableName) async {
 }
 ```
 
+## Repair Existing FTS Tables
+
+{/* TODO: Confirm these versions when the SDKs are released. They are the unreleased changelog sections of the PRs that enable recursive_triggers. */}
+
+The following SDK versions did not run `DELETE` triggers when they applied a synced change to an existing row:
+
+- Dart SDK on web, before 2.6.3
+- Kotlin SDK before 1.16.2
+- Swift SDK before 1.17.2
+- Rust SDK before 0.2.1
+
+The FTS triggers then left the old row in the FTS table. Searches could return duplicate results, match text that has changed, or return rows that no longer exist. Later inserts could fail with `constraint failed` when a new row got the `rowid` of an outdated FTS row.
+
+Upgrading the SDK stops new outdated rows from appearing, but it does not remove existing ones. To remove them, rebuild each FTS table once from its PowerSync table:
+
+```dart
+// migrations/fts_setup.dart
+
+SqliteMigration createFtsRebuildMigration(
+    {required int migrationVersion,
+    required String tableName,
+    required List<String> columns}) {
+  String internalName =
+      schema.tables.firstWhere((table) => table.name == tableName).internalName;
+  String stringColumns = columns.join(', ');
+
+  return SqliteMigration(migrationVersion, (tx) async {
+    // Remove all rows, including outdated rows, then copy the current rows again
+    await tx.execute('DELETE FROM fts_$tableName;');
+    await tx.execute('''
+      INSERT INTO fts_$tableName(rowid, id, $stringColumns)
+      SELECT rowid, id, ${generateJsonExtracts(ExtractType.columnOnly, 'data', columns)}
+      FROM $internalName;
+    ''');
+  });
+}
+```
+
+Add one rebuild migration for each FTS table, with a version number after your existing migrations:
+
+```dart
+migrations
+  ..add(createFtsRebuildMigration(
+      migrationVersion: 3, tableName: 'lists', columns: ['name']))
+  ..add(createFtsRebuildMigration(
+      migrationVersion: 4,
+      tableName: 'todos',
+      columns: ['description', 'list_id']));
+```
+
+If your app creates FTS tables at startup instead of in migrations, run the same two statements once for each FTS table after upgrading. Record that the rebuild has run, for example in a [local-only table](/client-sdks/advanced/local-only-usage), so that it does not run on every start.
+
 ## Implementations in Other SDKs
 
 - The React, React Native and Swift implementations do not use migrations to create the FTS tables. They create the FTS tables separately, see for example:
   - [utils/fts_setup.ts](https://github.com/powersync-ja/powersync-js/blob/main/demos/react-supabase-todolist/src/app/utils/fts_setup.ts) (React)
   - [library/fts/fts_setup.ts](https://github.com/powersync-ja/powersync-js/blob/main/demos/react-native-supabase-todolist/library/fts/fts_setup.ts) (React Native)
-  - [PowerSync/FtsSetup](https://github.com/powersync-ja/powersync-swift/blob/11def989bfbdc4f6ffe192192cd076abe17743c0/Demo/PowerSyncExample/PowerSync/FtsSetup.swift#L121) (Swift)
+  - [PowerSync/FtsSetup.swift](https://github.com/powersync-ja/powersync-swift/blob/main/Demos/PowerSyncExample/PowerSyncExample/PowerSync/FtsSetup.swift) (Swift)
+- These implementations create the same triggers as the Dart example.
 - See below for relevant snippets in the demo implementations.
 
 <Tabs>
@@ -219,7 +280,9 @@ Future<List> search(String searchTerm, String tableName) async {
   </Tab>
   <Tab title="Swift">
     ```swift
-    // See  https://github.com/powersync-ja/powersync-swift/blob/main/Demo/PowerSyncExample/PowerSync/SystemManager.swift#L89
+    // See https://github.com/powersync-ja/powersync-swift/blob/main/Demos/PowerSyncExample/PowerSyncExample/PowerSync/SystemManager.swift#L128
+    
+    try await configureFts(db: db, schema: AppSchema)
     ```
   </Tab>
 </Tabs>

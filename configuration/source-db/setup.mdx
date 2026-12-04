@@ -632,14 +632,25 @@ For more information about CDC, see:
 
 \* Azure SQL Database is always running on the latest version of the SQL Server DB Engine
 
+SQL Server Express and Web editions don't support CDC, so PowerSync can't replicate from them.
+
 ### Limitations / Known Issues
 
 - Schema changes are not adopted automatically. Adopting a schema change requires deploying an updated Sync Config. See [SQL Server Specifics](/maintenance-ops/implementing-schema-changes#sql-server-specifics) for the recommended workflows.
 - There is an inherent latency in replicating data from SQL Server to PowerSync. See [Latency](#latency) for more details.
 - Spatial data types are returned as JSON objects as supplied by the Tedious `node-mssql` client. See the notes [here](https://github.com/tediousjs/node-mssql?tab=readme-ov-file#geography-and-geometry).
 - Wildcard table names (`%`) are not supported. Every replicated table must be listed by name in your Sync Streams.
+- Views can't be replicated, because CDC captures only tables. If your Sync Streams reference a view, replication stops with [`PSYNC_S1602`](/debugging/error-codes#psync_s16xx-mssql-replication-issues). Sync the underlying tables instead.
+- CDC records computed columns (persisted or not) as `NULL`. The initial snapshot reads the real value, but every later insert or update replicates `NULL`. Leave computed columns out of your Sync Streams, or write the value to a normal column.
+- PowerSync copies tables with a single-column primary key in resumable batches during the initial snapshot. It copies other tables (composite keys or no primary key) in one pass, which restarts from the beginning if the Service restarts mid-copy.
 
 ### Database Setup Requirements
+
+Before you start, check these requirements:
+
+- **Permissions**: Enabling CDC on the database requires the `sysadmin` role (`db_owner` on Azure SQL Database). You do this once. PowerSync then connects as the database user created below.
+- **SQL Server Agent**: The Agent must be running, because Agent jobs fill the CDC change tables. If the Agent is stopped, enabling CDC still succeeds, but the change tables stay empty and PowerSync receives no changes. In the official SQL Server Docker image, the Agent is off by default, so set `MSSQL_AGENT_ENABLED=true`. Azure SQL Database manages the CDC jobs itself.
+- **Delayed durability**: SQL Server can't enable CDC on a database with delayed durability set, and it can't turn delayed durability on (`FORCED` or `ALLOWED`) while CDC is enabled. Run `SELECT delayed_durability_desc FROM sys.databases WHERE name = '<YOUR_DATABASE_NAME>';` and make sure that it returns `DISABLED`.
 
 #### 1. Enable CDC on the Database
 
@@ -664,8 +675,9 @@ Create a database user for PowerSync with the following permissions:
 - Read permissions on the replicated tables
 - `cdc_reader` role (grants access to CDC changetables and functions)
 - `SELECT` permission on the CDC schema (grants access to CDC metadata tables)
-- `VIEW DATABASE PERFORMANCE STATE` (SQL Server and Azure SQL)
-- `VIEW SERVER PERFORMANCE STATE` (SQL Server only)
+- `VIEW DATABASE PERFORMANCE STATE` (SQL Server 2022+ and Azure SQL)
+- `VIEW SERVER PERFORMANCE STATE` (SQL Server 2022+ only)
+- `VIEW SERVER STATE` instead of both of the above (SQL Server 2019 only)
 
 Create the login for the user first. This is done on the server / master database level:
 
@@ -720,6 +732,8 @@ END
 
 <Info>
   For Azure SQL Database, the `VIEW SERVER PERFORMANCE STATE` permission is not available and not required. Only `VIEW DATABASE PERFORMANCE STATE` is needed.
+
+  SQL Server 2019 doesn't have the `PERFORMANCE STATE` permissions, which were added in SQL Server 2022, so both `GRANT` statements above fail. On SQL Server 2019, run `GRANT VIEW SERVER STATE TO [powersync_user];` in the `master` database instead. It covers both views that PowerSync reads, `sys.dm_db_log_stats` and `sys.dm_db_partition_stats`.
 </Info>
 
 #### 3. Create the PowerSync Checkpoints Table
@@ -787,6 +801,8 @@ Capture Job settings of interest to PowerSync:
 Cleanup Job settings of interest to PowerSync:
 
 - **Retention:** The retention period before data is expired from the CDC tables. Default is 3 days. If your PowerSync instance is offline for longer than this period, data will need to be fully re-synced. Specified in minutes.
+
+CDC reads changes from the transaction log, so SQL Server can't free log space until the capture job has processed it. If the capture job stops or falls behind, the log grows. Monitor log growth.
 
 Recommended Capture Job settings:
 

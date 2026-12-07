@@ -24,6 +24,7 @@ Define filters in your Sync Config under `config.source_table_options`. The Serv
 - [Post Images](/configuration/source-db/setup#post-images) set to **Auto-Configure** (`post_images: auto_configure`) or **Read-only** (`post_images: read_only`). Pre-filtering does not support `post_images: off`.
 - With **Auto-Configure**, grant the Service permission to enable `changeStreamPreAndPostImages`. With **Read-only**, enable it yourself on every replicated collection. See [MongoDB Permissions](/configuration/source-db/setup#mongodb-permissions).
 - Indexes in your source database that support your filters. Create them before deploying the Sync Config, because the initial snapshot starts after deployment.
+- If a filter has an `$in` list large enough for the Service to split its snapshot into partitions, and the Service connects with a custom role, the `listIndexes` privilege on the source database. See [Large `$in` Filters](#large-in-filters) and [MongoDB Permissions](/configuration/source-db/setup#privileges-required-self-hosted-or-custom-roles).
 
 ## Configure Pre-filtering
 
@@ -64,7 +65,7 @@ This example replicates only `todos` with an explicit `archived: false` field. E
   <Step title="Deploy Your Sync Config">
     Deploy the Sync Config as you normally would. For PowerSync Cloud, use the [Dashboard or CLI](/intro/setup-guide#deploy-your-configuration). For self-hosted instances, see [Update Sync Streams](/maintenance-ops/self-hosting/update-sync-rules). Adding, changing, or removing filters forces a full reprocess: the Service creates a new replication stream and snapshots all replicated collections. Allow for that work when planning the deployment.
 
-    Validate the Sync Config before you deploy it. Use the **Validate** button in the Dashboard, `powersync validate` in the [CLI](/tools/cli), or the `/api/sync-rules/v1/validate` endpoint for self-hosted instances. If validation reports an inefficient snapshot index, create the recommended index before deployment. Index warnings are advisory and do not block deployment.
+    Validate the Sync Config before you deploy it. Use the **Validate** button in the Dashboard, `powersync validate` in the [CLI](/tools/cli), or the `/api/sync-rules/v1/validate` endpoint for self-hosted instances. If validation reports an inefficient snapshot index, create the recommended index before deployment. Validation also warns when the Service cannot split the snapshot of an `$in` filter with more than 200 values. See [Large `$in` Filters](#large-in-filters). Index warnings are advisory and do not block deployment.
   </Step>
 </Steps>
 
@@ -181,15 +182,84 @@ For filters on multiple fields:
 
 For an empty collection, validation checks the available index definitions. This confirms whether a compatible index exists, but it cannot confirm which query plan MongoDB will choose with data. After you populate the collection, [validate the Sync Config](#configure-pre-filtering) again to check the snapshot query plan.
 
-An index on only the filtered field can require MongoDB to read and sort all matching documents for every snapshot page. Including `_id` avoids that repeated work. MongoDB may still choose an `_id` index scan when a filter matches a large fraction of the collection.
+An index on only the filtered field can require MongoDB to read and sort all matching documents for every snapshot page. Including `_id` avoids that repeated work. MongoDB may still choose an `_id` index scan when a filter matches a large fraction of the collection, or when an `$in` list has many values. For the second case, see [Large `$in` Filters](#large-in-filters).
 
 For index options, see MongoDB's [`createIndex()` reference](https://www.mongodb.com/docs/manual/reference/method/db.collection.createIndex/).
+
+### Large `$in` Filters
+
+The snapshot reads each collection in `_id` order. For an `$in` filter, MongoDB produces this order from an index such as `{ store_id: 1, _id: 1 }` by merging one index range for each value. MongoDB merges at most 200 values this way. With more values, and sometimes with fewer, MongoDB scans the `_id` index instead. One snapshot page can then read large parts of the collection that do not match the filter, and the query can time out.
+
+PowerSync Service version 1.31.1 and later avoid this by splitting the snapshot of a large `$in` filter into partitions of up to 50 values each. The Service splits a collection's snapshot only when all of these conditions are true:
+
+- The filter is a top-level `$in`, or an `$and` that has exactly one `$in` as a direct term. Every partition keeps the other `$and` terms.
+- The `$in` list has more than 50 values.
+- An index has `_id` as its last key and the `$in` field among the keys before `_id`. The index must use the simple collation and must not be hidden, partial, or sparse.
+- A single-value `$eq` term in the same `$and` fixes every other key before `_id`.
+- The connection's role has the `listIndexes` privilege on the source database. The Service uses it to find a matching index. The built-in `read` role includes it. A custom role must grant it. See [MongoDB Permissions](/configuration/source-db/setup#privileges-required-self-hosted-or-custom-roles).
+
+The Service never splits `$or`, an `$in` inside `$or` or inside a nested `$and`, an `$and` with more than one `$in` term, or an `$in` on `_id`. The `_id` index already returns an `$in` on `_id` in order.
+
+For example, this filter replicates orders for a list of stores:
+
+```yaml
+config:
+  edition: 3
+  source_table_options:
+    orders:
+      mongodb_filter_expression:
+        $in: ['$$doc.store_id', ['store-001', 'store-002', 'store-003']] # List every store ID to replicate
+```
+
+This index lets the Service split the snapshot when the list has more than 50 store IDs:
+
+```javascript
+db.orders.createIndex(
+  { store_id: 1, _id: 1 },
+  { collation: { locale: 'simple' } }
+);
+```
+
+If the filter also fixes another field with `$eq`, that field can come before the `$in` field in the index:
+
+```yaml
+config:
+  edition: 3
+  source_table_options:
+    orders:
+      mongodb_filter_expression:
+        $and:
+          - $eq: ['$$doc.tenant', 'tenant-1']
+          - $in: ['$$doc.store_id', ['store-001', 'store-002', 'store-003']] # List every store ID to replicate
+```
+
+```javascript
+db.orders.createIndex(
+  { tenant: 1, store_id: 1, _id: 1 },
+  { collation: { locale: 'simple' } }
+);
+```
+
+An index on only the other term, such as `{ tenant: 1, _id: 1 }`, does not let the Service split this snapshot, because every partition would read all of that tenant's documents.
+
+The Service copies the partitions one after another, in the order of the values in your Sync Config. If the snapshot is interrupted, it resumes in the partition where it stopped. Duplicate values in the list cause additional reads, but the Service stores each document once.
+
+If the Service cannot split a snapshot, it reads the collection with one query for the whole filter. For an `$in` list with more than 200 values, the Service warns about this:
+
+- If no index matches, validation warns that the snapshot will not be split and names the index to create.
+- If the role lacks `listIndexes`, validation warns, and replication logs a warning once for each collection. The replication warning starts with `MongoDB pre-filter snapshot of <namespace>: The pre-filter $in on <field> has <n> values`.
+
+These warnings do not block deployment or replication. A list with 200 or fewer values does not cause a warning.
+
+Create the index and grant `listIndexes` before you deploy the Sync Config. If you create or drop a matching index, or grant or revoke `listIndexes`, while a collection's snapshot is in progress, the Service restarts that collection's snapshot from the beginning. It logs `Restarting snapshot of <table>: <reason>`. The Service does not store already copied documents again, so the restart repeats only the reads.
 
 ## Snapshot Progress
 
 For a filtered collection, the snapshot total counts only documents that match the pre-filter. The Service first tries to count matching documents within a timeout. If that count fails or times out, the Service estimates the total by sampling the collection. If sampling also fails, no total is available.
 
 The total can therefore be approximate or unavailable while the snapshot continues. An unavailable total does not indicate that replication has stopped.
+
+For a collection split into [partitions](#large-in-filters), the total still covers the whole filter. Progress messages also show `partition <i>/<N>`, the partition being copied and the number of partitions. See [Snapshot Progress](/debugging/log-reference#snapshot-progress) in the log reference.
 
 ## Changes to Filtered Documents
 

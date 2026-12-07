@@ -8,6 +8,8 @@ Electric [announced](https://electric.ax/blog/2026/08/11/electric-joining-databr
 
 This is an implementation guide for teams already using Electric Cloud's current Postgres Sync service. It assumes Postgres remains the system of record and covers high-level concepts to assist with a migration.
 
+Unless your app needs offline persistence, we recommend the [PowerSync In-Memory Collection](/client-sdks/frameworks/tanstack#powersync-in-memory-collection) for TanStack DB. Like Electric, it keeps synced rows in memory without a local database, and your mutation handlers keep sending writes to your backend. The collection is currently in [Alpha](/resources/feature-status). If your app needs offline persistence, use the PowerSync Web SDK, which keeps data in a local SQLite database. [Migrate the Frontend Code](#migrate-the-frontend-code) covers both.
+
 ## Concepts
 
 PowerSync Sync Streams are analogous to Electric Shapes, not Electric Streams. Electric Streams is a separate product and is out of scope for this guide.
@@ -22,10 +24,10 @@ A key architectural difference between Electric Shapes and Sync Streams is that 
 | Relational scope | Single table only. Use subqueries to filter, or multiple Shapes to sync related data. | JOIN supported. One stream can carry multiple queries. |
 | Filter language | Supported Postgres WHERE expressions, positional parameters, arrays, and subqueries. No non-deterministic functions. [[ref](https://electric.ax/docs/sync/guides/shapes#supported-operators)] | SQL subset with inner joins, subqueries, CTEs, and transformations; no GROUP BY, ORDER BY, LIMIT, or UNION. No non-deterministic functions. [[ref](/sync/supported-sql)] |
 | Authorization model | "Production apps should request shapes through your backend API for authorization and security". [[ref](https://electric.ax/docs/sync/guides/shapes#defining-shapes)] | Sync Stream queries define download access using signed JWT claims. Treat client-provided subscription parameters as untrusted. |
-| Client store | In-memory rows by default. Persistence and offline behavior require a separate client store or integration, such as PGlite or TanStack DB collections. | SQLite with a declared AppSchema. The Web SDK uses persistent IndexedDB by default; additional VFSes are available, and an in-memory VFS is optional. |
-| Local queries | `shape.rows`, `useShape`, TanStack DB live queries. | SQL against SQLite (`useQuery`, `watch()`). Also supports the TanStack DB interface and SQLite ORMs like Drizzle. |
-| Writes | Electric provides read-path sync only. The app defines its write path. | Local INSERT, UPDATE and DELETE operations enter a FIFO upload queue. Developer-defined `uploadData()` applies mutations via the developers' existing backend, which authorizes and applies them. |
-| Primary keys and types | Must always include Postgres primary key columns. | Each synced table requires a single unique text `id` column. Columns can be aliased, concatenated or cast [[ref](/sync/advanced/client-id)]. The PowerSync TanStack DB integration provides automatic support for rich types. [[ref](https://tanstack.com/db/latest/docs/collections/powersync-collection)] |
+| Client store | In-memory rows by default. Persistence and offline behavior require a separate client store or integration, such as PGlite or TanStack DB collections. | In-Memory Collection: rows held in TanStack DB collections in memory, with no client-side schema. Web SDK: SQLite with a declared AppSchema, stored in persistent IndexedDB by default; additional VFSes are available, and an in-memory VFS is optional. |
+| Local queries | `shape.rows`, `useShape`, TanStack DB live queries. | In-Memory Collection: TanStack DB live queries. Web SDK: SQL against SQLite (`useQuery`, `watch()`), TanStack DB live queries, and SQLite ORMs like Drizzle. |
+| Writes | Electric provides read-path sync only. The app defines its write path. | In-Memory Collection: TanStack DB mutation handlers call your backend, then `confirmWrites()` waits until the change syncs back, in place of `awaitTxId()`. Web SDK: local INSERT, UPDATE and DELETE operations enter a FIFO upload queue. Developer-defined `uploadData()` applies mutations via the developers' existing backend, which authorizes and applies them. |
+| Primary keys and types | Must always include Postgres primary key columns. | Each synced table requires a single unique text `id` column. Columns can be aliased, concatenated or cast [[ref](/sync/advanced/client-id)]. Values sync as text, integer or real [[ref](/sync/types)]. The In-Memory Collection's `parse` function converts them into your app's types. |
 | Performance consideration | Shape filter design affects throughput. [[ref](https://electric.ax/docs/sync/guides/shapes#throughput)] | Bucket cardinality affects sync performance. [[ref](/sync/streams/bucket-count#limits)] |
 
 ## Migration
@@ -57,10 +59,10 @@ Since the PowerSync Service connects directly to Postgres, various network-level
 
 In this step you will write your Sync Streams YAML. This will:
 
-- Define how subsets of your Postgres data are synced to SQLite (on the client).
+- Define which subsets of your Postgres data sync to each client.
 - Move download authorization into Sync Stream queries. You keep write authorization in your backend. PowerSync uses signed JWT claims for access checks. Sync Streams accept client parameters, but these should not be relied on for authorization checks.
 
-Refer to the [Sync Streams documentation](/sync/streams/overview). If the [supported Sync Streams SQL](/sync/supported-sql) doesn't support the specific query you are trying to write, sync the required streams and then run ORDER BY, LIMIT, aggregates, joins, etc. in local SQLite.
+Refer to the [Sync Streams documentation](/sync/streams/overview). If the [supported Sync Streams SQL](/sync/supported-sql) doesn't support the specific query you are trying to write, sync the required streams and then run ORDER BY, LIMIT, aggregates, joins, etc. in your client-side queries, such as TanStack DB live queries.
 
 #### Example
 
@@ -116,9 +118,104 @@ Our [authentication documentation](/configuration/auth/overview) covers how to s
 
 ### Migrate the Frontend Code
 
-The PowerSync client owns a local SQLite database that intelligently merges rows from all active Sync Streams. It exposes local SQL and live query (watch) APIs. It optionally records mutations in a FIFO upload queue. Note that migrations from PGlite to SQLite are possible but out of scope for this guide.
+Choose the client for your app:
 
-PowerSync provides SDKs for many platforms: JS/TS (Web, React Native, Node, Capacitor and Tauri), Dart, Kotlin, Swift, .NET and Rust. This section only covers Web JS/TS.
+- **PowerSync In-Memory Collection (recommended):** For apps that don't need offline persistence. Like Electric, it keeps synced rows in TanStack DB collections in memory. If your app uses the Electric Collection for TanStack DB, your components can keep using TanStack DB live queries. Update your collection definitions and mutation handlers as described below. If your app reads shapes with `useShape` or `ShapeStream`, you move those reads to TanStack DB live queries.
+- **PowerSync Web SDK:** For apps that need offline persistence. Synced data and pending mutations survive page reloads, and the app keeps working without a connection. PowerSync also provides SDKs for React Native, Node, Capacitor, Tauri, Dart, Kotlin, Swift, .NET and Rust. This guide covers the Web SDK.
+
+#### With the PowerSync In-Memory Collection
+
+<Steps>
+  <Step title="Install the Collection">
+    Replace the Electric Collection package with the PowerSync In-Memory Collection. Keep your TanStack DB framework adapter, such as `@tanstack/react-db`.
+
+    ```bash
+    pnpm remove @tanstack/electric-db-collection
+    pnpm add @tanstack/powersync-direct-db-collection
+    ```
+  </Step>
+  <Step title="Create a PowerSync Client">
+    Create one `PowerSyncClient` for your app. Its `getToken` function returns the JWT from [Set Up Authentication](#set-up-authentication). All collections that use the client share one connection to the PowerSync Service.
+
+    ```ts
+    import { PowerSyncClient } from '@tanstack/powersync-direct-db-collection'
+    
+    export const powerSync = new PowerSyncClient({
+      endpoint: 'https://<your-instance>.powersync.journeyapps.com',
+      // Return a PowerSync JWT for the current user
+      getToken: async (signal) => {
+        const response = await fetch('/api/powersync-token', { signal })
+        return (await response.json()).token
+      },
+    })
+    ```
+  </Step>
+  <Step title="Replace Your Electric Collections">
+    Replace each `electricCollectionOptions` call with `powerSyncCollectionOptions`:
+
+    | Electric Collection | PowerSync In-Memory Collection |
+    | --- | --- |
+    | `shapeOptions` (`url`, `params`) | `table`, plus the Sync Streams to subscribe to: `streams` for a fixed list, or `getSubscriptions` to subscribe per live query |
+    | `getKey` | Not needed. Rows are keyed by their text `id` column. If your table uses another primary key, map it to `id` in your Sync Streams ([details](/sync/advanced/client-id)). |
+    | `schema` | Use `parse` to validate and convert synced rows, for example `(row) => taskSchema.parse(row)`. Values follow PowerSync's [type mapping](/sync/types), for example `1` or `0` for booleans and text for `numeric`, so your schema may need to convert them. |
+    | `awaitTxId()` or `awaitMatch()` in mutation handlers | `confirmWrites()` |
+
+    `parse` runs only on synced rows. If you rely on Electric's `schema` to validate local inserts or updates, validate those values in your app before you mutate a collection.
+
+    Shapes sync only the rows that each request asks for. To get the same behavior, use `getSubscriptions` with parameterized Sync Streams. This collection subscribes to the `project_tasks` stream from the [example above](#example) for each project that a live query filters on:
+
+    ```ts
+    import { createCollection, parseLoadSubsetOptions } from '@tanstack/react-db'
+    import { powerSyncCollectionOptions } from '@tanstack/powersync-direct-db-collection'
+    
+    type Task = { id: string; project_id: string; title: string; status: string }
+    
+    export const tasksCollection = createCollection(
+      powerSyncCollectionOptions<Task>({
+        client: powerSync,
+        table: 'tasks',
+        parse: (row) => ({
+          id: String(row.id),
+          project_id: String(row.project_id),
+          title: String(row.title),
+          status: String(row.status),
+        }),
+        getSubscriptions: (options) => {
+          const { filters } = parseLoadSubsetOptions(options)
+          const project = filters.find(
+            (f) => f.field.join('.') === 'project_id' && f.operator === 'eq',
+          )
+          return project
+            ? [{ name: 'project_tasks', parameters: { project_id: project.value } }]
+            : []
+        },
+        onUpdate: async ({ transaction, collection }) => {
+          const response = await fetch('/api/tasks', {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(
+              transaction.mutations.map((m) => ({ id: m.key, ...m.changes })),
+            ),
+          })
+          if (!response.ok) throw new Error(`Update failed: ${response.status}`)
+          await collection.utils.confirmWrites()
+        },
+      }),
+    )
+    ```
+
+    Each subscription lasts as long as the live query that requested it. For a fixed subscription instead, replace `getSubscriptions` with `streams: [{ name: 'project_tasks', parameters: { project_id: projectId } }]`, where `projectId` is the ID of the project to sync.
+  </Step>
+  <Step title="Update Mutation Handlers">
+    Your backend no longer needs to return a transaction ID. In each handler, replace `awaitTxId()` or `awaitMatch()` with `confirmWrites()`, as in the `onUpdate` handler above. After your backend has written the change, `confirmWrites()` waits until it has synced back through PowerSync, and TanStack DB then replaces the optimistic state with the synced data.
+  </Step>
+</Steps>
+
+For connection status, error handling and other options, see [PowerSync In-Memory Collection](/client-sdks/frameworks/tanstack#powersync-in-memory-collection).
+
+#### With the PowerSync Web SDK
+
+The Web SDK owns a local SQLite database that intelligently merges rows from all active Sync Streams. It exposes local SQL and live query (watch) APIs. It optionally records mutations in a FIFO upload queue. Note that migrations from PGlite to SQLite are possible but out of scope for this guide.
 
 <Steps>
   <Step title="Install the PowerSync Web SDK">

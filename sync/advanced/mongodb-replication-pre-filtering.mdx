@@ -24,7 +24,7 @@ Define filters in your Sync Config under `config.source_table_options`. The Serv
 - [Post Images](/configuration/source-db/setup#post-images) set to **Auto-Configure** (`post_images: auto_configure`) or **Read-only** (`post_images: read_only`). Pre-filtering does not support `post_images: off`.
 - With **Auto-Configure**, grant the Service permission to enable `changeStreamPreAndPostImages`. With **Read-only**, enable it yourself on every replicated collection. See [MongoDB Permissions](/configuration/source-db/setup#mongodb-permissions).
 - Indexes in your source database that support your filters. Create them before deploying the Sync Config, because the initial snapshot starts after deployment.
-- If a filter has an `$in` list large enough for the Service to split its snapshot into partitions and the Service connects with a custom role, grant that role the `listIndexes` privilege on the source database. See [Large `$in` Filters](#large-in-filters) and [MongoDB Permissions](/configuration/source-db/setup#privileges-required-self-hosted-or-custom-roles).
+- If a filter has an `$in` list with more than 50 values and the Service connects with a custom role, grant that role the `listIndexes` privilege on the source database. See [Large `$in` Filters](#large-in-filters) and [MongoDB Permissions](/configuration/source-db/setup#privileges-required-self-hosted-or-custom-roles).
 
 ## Configure Pre-filtering
 
@@ -65,7 +65,7 @@ This example replicates only `todos` with an explicit `archived: false` field. E
   <Step title="Deploy Your Sync Config">
     Deploy the Sync Config as you normally would. For PowerSync Cloud, use the [Dashboard or CLI](/intro/setup-guide#deploy-your-configuration). For self-hosted instances, see [Update Sync Streams](/maintenance-ops/self-hosting/update-sync-rules). Adding, changing, or removing filters forces a full reprocess: the Service creates a new replication stream and snapshots all replicated collections. Allow for that work when planning the deployment.
 
-    Validate the Sync Config before you deploy it. Use the **Validate** button in the Dashboard, `powersync validate` in the [CLI](/tools/cli), or the `/api/sync-rules/v1/validate` endpoint for self-hosted instances. If validation reports an inefficient snapshot index, create the recommended index before deployment. Validation also warns when the Service cannot split the snapshot of an `$in` filter with more than 200 values. See [Large `$in` Filters](#large-in-filters). Index warnings are advisory and do not block deployment.
+    Validate the Sync Config before you deploy it. Use the **Validate** button in the Dashboard, `powersync validate` in the [CLI](/tools/cli), or the `/api/sync-rules/v1/validate` endpoint for self-hosted instances. If validation reports an inefficient snapshot index, create the recommended index before deployment. Validation also warns when a filter has a shape the Service splits and more than 200 `$in` values, but the Service cannot split its snapshot. See [Large `$in` Filters](#large-in-filters). Index warnings are advisory and do not block deployment.
   </Step>
 </Steps>
 
@@ -194,8 +194,8 @@ PowerSync Service version 1.31.1 and later avoid this by splitting the snapshot 
 
 - The filter is a top-level `$in`, or an `$and` that has exactly one `$in` as a direct term. Every partition keeps the other `$and` terms.
 - The `$in` list has more than 50 values.
-- An index has `_id` as its last key and the `$in` field among the keys before `_id`. The index must use the simple collation and must not be hidden, partial, or sparse.
-- A single-value `$eq` term in the same `$and` fixes every other key before `_id`.
+- An index has `_id` as its last key and the `$in` field among the keys before `_id`. The index must use the simple collation and only ascending or descending keys, and must not be hidden, partial, or sparse.
+- A single-value `$eq` term in the same `$and`, or in an `$and` nested inside it, fixes every other key before `_id`.
 - The connection's role has the `listIndexes` privilege on the source database. The Service uses it to find a matching index. The built-in `read` role includes it. A custom role must grant it. See [MongoDB Permissions](/configuration/source-db/setup#privileges-required-self-hosted-or-custom-roles).
 
 The Service never splits `$or`, an `$in` inside `$or` or inside a nested `$and`, an `$and` with more than one `$in` term, or an `$in` on `_id`. The `_id` index already returns an `$in` on `_id` in order.
@@ -244,14 +244,14 @@ An index on only the other term, such as `{ tenant: 1, _id: 1 }`, does not let t
 
 The Service copies the partitions one after another, in the order of the values in your Sync Config. If the snapshot is interrupted, it resumes in the partition where it stopped. Duplicate values in the list cause additional reads, but the Service stores each document once.
 
-If the Service cannot split a snapshot, it reads the collection with one query for the whole filter. For an `$in` list with more than 200 values, the Service warns about this:
+If the Service cannot split a snapshot, it reads the collection with one query for the whole filter. For a filter with one of the shapes the Service splits and an `$in` list with more than 200 values, the Service warns about this:
 
 - If no index matches, validation warns that the snapshot will not be split and names the index to create.
-- If the role lacks `listIndexes`, validation warns, and replication logs a warning once for each collection. The replication warning starts with `MongoDB pre-filter snapshot of <namespace>: The pre-filter $in on <field> has <n> values`.
+- If the role lacks `listIndexes`, validation warns, and replication logs a warning when it snapshots the collection. The replication warning starts with `MongoDB pre-filter snapshot of <namespace>: The pre-filter $in on <field> has <n> values`.
 
-These warnings do not block deployment or replication. A list with 200 or fewer values does not cause a warning.
+These warnings do not block deployment or replication. Neither warning appears for a list with 200 or fewer values, or for a filter shape the Service never splits, such as an `$in` inside `$or`. Validation can still report other snapshot index warnings for these filters.
 
-Create the index and grant `listIndexes` before you deploy the Sync Config. If you create or drop a matching index, or grant or revoke `listIndexes`, while a collection's snapshot is in progress, the Service restarts that collection's snapshot from the beginning. It logs `Restarting snapshot of <table>: <reason>`. The Service does not store already copied documents again, so the restart repeats only the reads.
+Create the index and grant `listIndexes` before you deploy the Sync Config. The Service decides how to split a collection's snapshot when the snapshot starts, and again when it resumes after an interruption. If you create or drop a matching index, or grant or revoke `listIndexes`, during the snapshot, the running snapshot keeps its current split. If the split is different when the snapshot resumes, the Service restarts that collection's snapshot from the beginning and logs `Restarting snapshot of <table>: <reason>`. The Service does not store already copied documents again, so the restart repeats only the reads.
 
 ## Snapshot Progress
 

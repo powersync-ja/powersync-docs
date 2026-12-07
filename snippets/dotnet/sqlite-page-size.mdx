@@ -1,0 +1,49 @@
+Use `Microsoft.Data.Sqlite`, the same provider as PowerSync's default .NET adapter. Disable pooling on the temporary connection so disposing it releases the SQLite handle.
+
+```csharp
+using System;
+using System.IO;
+using Microsoft.Data.Sqlite;
+using PowerSync.Common.Client;
+
+static void SetPageSize(string path)
+{
+    var options = new SqliteConnectionStringBuilder
+    {
+        DataSource = path,
+        Pooling = false,
+    };
+    using var sqlite = new SqliteConnection(options.ToString());
+    sqlite.Open();
+    using var command = sqlite.CreateCommand();
+
+    object? Execute(string sql)
+    {
+        command.CommandText = sql;
+        return command.ExecuteScalar();
+    }
+
+    if (Convert.ToInt64(Execute("PRAGMA page_size")) == 16384) return;
+
+    if (Equals(Execute("PRAGMA journal_mode"), "wal") &&
+        !Equals(Execute("PRAGMA journal_mode = DELETE"), "delete"))
+    {
+        throw new InvalidOperationException("Could not switch SQLite out of WAL mode.");
+    }
+
+    Execute("PRAGMA page_size = 16384");
+    Execute("VACUUM");
+    if (Convert.ToInt64(Execute("PRAGMA page_size")) != 16384)
+    {
+        throw new InvalidOperationException("SQLite did not adopt 16 KiB pages.");
+    }
+}
+
+var databasePath = Path.GetFullPath("powersync.sqlite");
+SetPageSize(databasePath);
+var db = new PowerSyncDatabase(new PowerSyncDatabaseOptions
+{
+    Schema = schema,
+    Database = new SQLOpenOptions { DbFilename = databasePath },
+});
+```

@@ -9,7 +9,7 @@ See [Handling Update Conflicts](/handling-writes/handling-update-conflicts) for 
 
 **Retail inventory**: Two clerks ring up the same item while offline. You need to subtract both quantities, not replace one count with the other.
 
-**Healthcare records**: A doctor updates diagnosis while a nurse updates vitals on the same patient record. Both changes matter, you can't lose either.
+**Healthcare records**: A doctor updates diagnosis while a nurse updates vitals on the same patient record. Both changes matter, and you can't lose either.
 
 **Order workflows**: Once an order ships, it should lock. Status must progress logically (pending → processing → shipped), not jump around randomly.
 
@@ -46,13 +46,12 @@ interface CrudEntry {
 
 ### What Your Backend Receives
 
-**Client-side connector sends:**
+**Your mutation uploader sends:**
 
 Map the fields explicitly because the SDK's `CrudEntry.toJSON()` uses different field names.
 
 ```javascript
-// uploadData in your client connector
-async uploadData(database) {
+async function uploadData({ database }) {
   const transaction = await database.getNextCrudTransaction();
   if (!transaction) return;
 
@@ -109,17 +108,17 @@ async uploadData(database) {
 
 ## Implementation Examples
 
-The following examples demonstrate the core logic and patterns for implementing conflict resolution strategies. All client-side code is written for React/Web applications, backend examples use Node.js, and database queries target Postgres. While these examples should work as-is, they're intended as reference implementations, focus on understanding the underlying patterns and adapt them to your specific stack and requirements.
+The following examples show the core logic of each conflict resolution strategy. Client-side code is written for React/Web, backend examples use Node.js, and database queries target Postgres. Treat them as reference implementations: focus on the underlying patterns and adapt them to your stack and requirements.
 
 ---
 
 ## Strategy 1: Timestamp-Based Detection
 
-The idea is simple: add a `modified_at` timestamp to each row. When a client updates a row, compare their timestamp to the one in the database. If theirs is older, someone else changed the row while they were offline, so you treat it as a conflict.
+Add a `modified_at` timestamp to each row. When a client updates a row, compare their timestamp to the one in the database. If theirs is older, someone else changed the row while they were offline, so you treat it as a conflict.
 
-This is great for quick staleness checks. You are not merging changes, just stopping outdated writes, similar to noticing a Google Doc changed while you were editing a local copy.
+This suits quick staleness checks. Instead of merging changes, you reject outdated writes, similar to noticing that a Google Doc changed while you were editing a local copy.
 
-The only real catch is **clock drift**. If server and client clocks are out of sync, you can get false conflicts. And if clients generate timestamps themselves, make sure they all use the same timezone.
+The main risk is **clock drift**: if server and client clocks are out of sync, you can get false conflicts.
 
 ### Database Schema
 
@@ -192,7 +191,7 @@ async function handleUpdate(operation, userId) {
 ```
 
 <Warning>
-  Timestamps can be unreliable if servers have **clock skew**. Additionally, if clients are writing timestamps (rather than letting the database generate them), ensure all clients use the same timezone/localization as the server. For critical data, use sequence numbers instead.
+  If clients write timestamps instead of letting the database generate them, make sure all clients use the same timezone as the server. For critical data, use sequence numbers instead.
 </Warning>
 
 ---
@@ -260,9 +259,9 @@ async function handleUpdateWithVersion(operation) {
 
 ## Strategy 3: Field-Level Last Write Wins
 
-Here things get more fine-grained. Instead of tracking changes for the whole row, you track them per field. If one user updates the title and another updates the status, both changes can succeed because they touched different fields.
+Instead of tracking changes for the whole row, you track them per field. If one user updates the title and another updates the status, both changes can succeed because they touched different fields.
 
-You store a timestamp for each field you care about. When an update comes in, you compare the client’s timestamp for each field to what’s in the database and only apply the fields that are newer. This allows concurrent edits to coexist as long as they are not modifying the same field.
+You store a timestamp for each field you care about. When an update comes in, you compare the client’s timestamp for each field to what’s in the database and only apply the fields that are newer.
 
 The downside is extra complexity. You end up with more timestamp columns, and your backend has to compare fields one by one. But for apps like task managers or form builders, where different parts of a record are often edited independently, this avoids a lot of unnecessary conflicts.
 
@@ -375,11 +374,11 @@ async function fieldLevelLWW(operation) {
 
 ## Strategy 4: Business Rule Validation
 
-Sometimes conflicts aren’t about timing at all, they’re about your business rules. Maybe an order that has shipped can’t be edited, or a status can’t jump from `pending` to `completed` without hitting `processing` or **prices** can only change with manager approval.
+Sometimes conflicts aren’t about timing at all, but about your business rules. For example, an order that has shipped can’t be edited, a status can’t jump from `pending` to `completed` without passing through `processing`, or prices can only change with manager approval.
 
 This approach isn’t about catching concurrent edits. It’s about enforcing valid state transitions. You look at the current state in the database, compare it to what the client wants, and decide whether that move is allowed.
 
-This is where your domain rules live. The logic becomes the gatekeeper that blocks changes that don’t make sense. You can also layer it with other methods: check timestamps first, then validate your business rules, and only then apply the update.
+You can also combine this approach with other methods: check timestamps first, then validate your business rules, and only then apply the update.
 
 ### Backend with Business Rules
 
@@ -471,7 +470,7 @@ async function validateOrderUpdate(db, operation) {
 
 Sometimes you can’t automatically fix a conflict. Both versions might be valid, and you need a human to choose. In those cases you record the conflict instead of picking a winner. You save both versions in a `write_conflicts` table and sync that back to the client so the user can decide.
 
-The flow is simple: detect the conflict, store the client and server versions, surface it in the UI, and let the user choose or merge. After they resolve it, you mark the conflict as handled.
+To do this, you detect the conflict, store the client and server versions, surface it in the UI, and let the user choose or merge. After they resolve it, you mark the conflict as handled.
 
 This is the safest option for high-stakes data where losing either version isn’t acceptable, like medical records, legal documents, or financial entries. The tradeoff is extra UI work and shifting the final decision to the user.
 
@@ -658,11 +657,11 @@ function ConflictResolver() {
 
 ## Strategy 6: Change-Level Status Tracking
 
-This approach works differently. Instead of merging everything in one atomic update, you log each field change as its own row in a separate table. If a user edits the title of a task, you still apply an optimistic update to the main table, but you also write a row to a `field_changes` table that records who changed what and to which value.
+Instead of merging everything in one atomic update, you log each field change as its own row in a separate table. If a user edits the title of a task, you still apply an optimistic update to the main table, but you also write a row to a `field_changes` table that records who changed what and to which value.
 
 Your backend then processes these changes asynchronously. Each one gets a status like `pending`, `applied`, or `failed`. If a change fails validation, you mark it as `failed` and surface the error in the UI. The user can see exactly which fields succeeded and which didn’t, and retry the failed ones without resubmitting everything.
 
-This gives you excellent visibility. You get a clear history of every change, who made it, and when it happened. The cost is extra writes, since every field update creates an additional log entry. But for compliance-heavy systems or any app that needs detailed auditing, the tradeoff could be worth it.
+This keeps a history of every change, who made it, and when it happened. The cost is extra writes, since every field update creates an additional log entry. For compliance-heavy systems or any app that needs detailed auditing, the tradeoff can be worth it.
 
 The implementation below shows the full version with complete status tracking. If you don't need all that complexity, see the simpler variations at the end of this section.
 
@@ -831,11 +830,11 @@ function TaskEditor({ taskId }: { taskId: string }) {
 
 ### Other Variations
 
-The implementation above syncs the `field_changes` table bidirectionally, giving you full visibility into change status on the client. But there are two simpler approaches that reduce overhead when you don't need complete status tracking:
+The implementation above syncs the `field_changes` table bidirectionally, giving you full visibility into change status on the client. If you don't need complete status tracking, there are two simpler approaches:
 
 #### Insert-Only (Fire and Forget)
 
-For scenarios where you just need to record changes without tracking their status. For example, logging analytics events or recording simple increment/decrement operations. How it works:
+This variation records changes without tracking their status. How it works:
 
 - Mark the table as `insertOnly: true` in your client schema
 - Don't include the `field_changes` table in your Sync Streams
@@ -864,7 +863,7 @@ const fieldChanges = new Table(
 
 #### Pending-Only (Temporary Tracking)
 
-For scenarios where you want to show sync status temporarily but don't need a permanent history on the client. How it works:
+This variation shows sync status temporarily, without keeping a permanent history on the client. How it works:
 
 - Use a normal table on the client (not `insertOnly`)
 - Don't include the `field_changes` table in your Sync Streams
@@ -904,15 +903,15 @@ function SyncIndicator({ taskId }: { taskId: string }) {
 }
 ```
 
-**When to use:** Showing "syncing..." indicators, temporary status tracking without long-term storage overhead, cases where you want automatic cleanup after sync.
+**When to use:** Showing "syncing..." indicators and other temporary status tracking, where you want changes cleaned up automatically after sync.
 
 **Tradeoff:** Can't show detailed server-side error messages (unless the server writes to a separate errors table that _is_ in Sync Streams). No long-term history on the client.
 
 ## Strategy 7: Cumulative Operations (Inventory)
 
-For scenarios like inventory management, simply replacing values causes data loss. When two clerks simultaneously sell the same item while offline, both sales must be honored. The solution is to treat certain fields as **deltas** rather than absolute values, you subtract incoming quantities from the current stock rather than replacing the count.
+In inventory management, replacing values causes data loss. When two clerks sell the same item while offline, both sales must be honored. The solution is to treat certain fields as **deltas** rather than absolute values: you subtract incoming quantities from the current stock instead of replacing the count.
 
-This requires your backend to recognize which operations should be cumulative. For inventory quantity changes, you apply the delta (e.g., `-3 units`) to the current value rather than setting it directly. This ensures all concurrent sales are properly recorded without overwriting each other.
+This requires your backend to recognize which operations should be cumulative. For inventory quantity changes, you apply the delta (e.g., `-3 units`) to the current value rather than setting it directly.
 
 ### Database Schema
 
@@ -1133,9 +1132,9 @@ async function processOperation(operation) {
 
 ---
 
-## Complete Backend Example
+## Combining the Strategies
 
-Here's how to tie it all together in a Node.js backend with Postgres.
+This example combines the strategies above in a Node.js write endpoint with Postgres.
 
 Include the helpers from Strategies 4 and 5 and your order patch and delete handlers. Add authentication middleware before the route to set `req.user`.
 
@@ -1258,7 +1257,7 @@ app.listen(3000, () => {
 
 ## Best Practices
 
-**Design for idempotency:** Operations arrive multiple times. Check for existing records before inserting, use upserts, or track operation IDs to skip duplicates.
+**Design for idempotency:** Operations can arrive more than once. Check for existing records before inserting, use upserts, or track operation IDs to skip duplicates.
 
 **Test offline scenarios:** Simulate two clients going offline, making conflicting changes, then syncing. Does your resolution strategy behave as expected?
 
@@ -1268,6 +1267,6 @@ app.listen(3000, () => {
 
 **Log conflicts for analysis:** Track how often conflicts occur and why. This data helps you improve UX or adjust resolution strategies.
 
-**Leverage CRDTs for collaborative docs:** For scenarios with real-time collaboration, consider CRDTs to automatically handle concurrent edits. For information on CRDTs, see [our separate guide](/client-sdks/advanced/crdts).
+**Use CRDTs for collaborative docs:** For scenarios with real-time collaboration, consider CRDTs to automatically handle concurrent edits. For information on CRDTs, see [our separate guide](/client-sdks/advanced/crdts).
 
 **Collaborative editing without using CRDTs:** You can use PowerSync for collaborative text editing without the complexity of CRDTs. See Matthew Weidner's blog post on [collaborative text editing using PowerSync](https://www.powersync.com/blog/collaborative-text-editing-over-powersync).

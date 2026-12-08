@@ -28,7 +28,7 @@ The Self-Hosted Dashboard runs as a Docker container next to your PowerSync Serv
 ## Requirements
 
 - **PowerSync Service v1.27.1 or later.**
-- **Network access to the Service API.** The dashboard container must be able to reach the Service's port, such as `http://powersync:8080` on a shared Docker network.
+- **Network access to the Service API.** The dashboard container must be able to reach the Service's port, such as `http://powersync:8080` on a shared Docker network. The Service can also run on another machine, if the dashboard's machine can reach it.
 - **An API token.** Give the dashboard its own entry in the Service's [`api.tokens`](/configuration/powersync-service/self-hosted-instances#api), so you can rotate it without affecting CLI or CI tokens.
 
 ## Access Control
@@ -78,10 +78,12 @@ The Self-Hosted Dashboard runs as a Docker container next to your PowerSync Serv
     Both URL defaults use the port in `PS_PORT` if you set it.
   </Tab>
   <Tab title="Manual">
-    Use these steps if you run the Service with your own Docker Compose setup, with `docker run`, or in Kubernetes.
+    Use these steps if you run the Service with your own Docker Compose setup, with `docker run`, or in Kubernetes. They also work if the Service runs on a different machine than the dashboard.
 
     <Steps>
       <Step title="Create a Token">
+        The Service and the dashboard use the same token. If they run on different machines, use the same token value on both.
+
         <Tabs>
           <Tab title="Docker Compose">
             Generate a token and save it as `PS_DASHBOARD_TOKEN` in the `.env` file next to `docker-compose.yaml`.
@@ -110,10 +112,29 @@ The Self-Hosted Dashboard runs as a Docker container next to your PowerSync Serv
             - !env PS_DASHBOARD_TOKEN
         ```
 
-        The Service reads the token value from `PS_DASHBOARD_TOKEN` when it starts.
+        The Service reads the token value from the `PS_DASHBOARD_TOKEN` environment variable when it starts. If the Service runs on another machine, set this variable in that Service's environment and restart the Service.
+      </Step>
+      <Step title="Choose the Service URLs">
+        The dashboard needs two URLs for your Service:
+
+        - `POWERSYNC_ADMIN_URL` is where the dashboard container reaches the Service API. The container sends these requests from inside Docker, so `localhost` in this URL means the dashboard container, not your machine.
+        - `POWERSYNC_CLIENT_URL` is the URL your apps connect to, such as `http://localhost:8080` in local development. Sync Test connects to it from your browser, so your browser must be able to reach it.
+
+        Set `POWERSYNC_ADMIN_URL` based on where your Service runs:
+
+        | Where your Service runs | `POWERSYNC_ADMIN_URL` |
+        | --- | --- |
+        | In a container on the same Docker network as the dashboard | The container or Compose service name, such as `http://powersync:8080`. |
+        | On the same machine, outside the dashboard's Docker network | `http://host.docker.internal:8080`, with the port that the Service listens on or publishes on your machine. |
+        | In Kubernetes | The Service's fully qualified name, such as `http://powersync.<namespace>.svc.cluster.local:8080`, so the name resolves even if the Service doesn't exist yet when the dashboard starts. |
+        | On another machine | The Service's URL as the dashboard's machine reaches it, such as `https://powersync.<your-domain>`. |
+
+        Docker Desktop on macOS and Windows resolves `host.docker.internal`. On Linux, add it to the dashboard container: use `--add-host=host.docker.internal:host-gateway` with `docker run`, or `extra_hosts: ["host.docker.internal:host-gateway"]` in Docker Compose.
+
+        If the Service runs on another machine, the dashboard sends its API token over the network with every request. Use an `https` URL or a private network between the two machines. If a private certificate authority signed the Service's certificate, mount its CA bundle and set `POWERSYNC_ADMIN_CA_FILE`.
       </Step>
       <Step title="Start the Dashboard">
-        Run the dashboard on the same Docker network as the Service. If your apps connect to a different URL than `http://localhost:8080`, set `POWERSYNC_CLIENT_URL` to the Service URL they use.
+        The examples use the URLs for a Service on the same Docker network. If you chose other URLs in the previous step, change `POWERSYNC_ADMIN_URL` and `POWERSYNC_CLIENT_URL` in the example. The Docker Compose example adds the dashboard to the Compose project that runs your Service. Otherwise, use the `docker run` example.
 
         <Tabs>
           <Tab title="Docker Compose">
@@ -128,7 +149,7 @@ The Self-Hosted Dashboard runs as a Docker container next to your PowerSync Serv
             ```
           </Tab>
           <Tab title="docker run">
-            Recreate the Service container using your existing command with `-e PS_DASHBOARD_TOKEN="$(cat powersync_admin_token)"` before the image name. Then start the dashboard:
+            If the Service runs in a container on this machine, recreate it using your existing command with `-e PS_DASHBOARD_TOKEN="$(cat powersync_admin_token)"` before the image name. Then start the dashboard:
 
             ```bash
             docker run -d --name powersync-dashboard \
@@ -142,13 +163,13 @@ The Self-Hosted Dashboard runs as a Docker container next to your PowerSync Serv
               powersync/powersync-dashboard:latest
             ```
 
-            `--network` must be a network that the Service container is on. Docker's default `bridge` network doesn't resolve container names. For a Docker Compose project, the network is usually `<project>_default`. Run `docker network ls` to list networks.
+            `--network` must be a network that the Service container is on. Docker's default `bridge` network doesn't resolve container names. For a Docker Compose project, the network is usually `<project>_default`. Run `docker network ls` to list networks. If `POWERSYNC_ADMIN_URL` uses `host.docker.internal` or the address of another machine, leave out `--network`.
           </Tab>
         </Tabs>
 
         The container runs as an unprivileged user (UID 101). If you mount a token file, make it readable by this user.
 
-        In Kubernetes, use the Service's fully qualified name in `POWERSYNC_ADMIN_URL`, such as `http://powersync.<namespace>.svc.cluster.local:8080`, so the name resolves even if the Service doesn't exist yet when the dashboard starts. The container writes only to `/tmp`, so for a read-only root filesystem, set `readOnlyRootFilesystem: true` and mount an `emptyDir` volume at `/tmp`.
+        The container writes only to `/tmp`. In Kubernetes, for a read-only root filesystem, set `readOnlyRootFilesystem: true` and mount an `emptyDir` volume at `/tmp`.
       </Step>
       <Step title="Open the Dashboard">
         Go to `http://localhost:8090`. The dashboard starts even if the Service is not available yet, and it connects when the Service responds.
@@ -186,7 +207,7 @@ For all the ways to update Sync Config, see [Update Sync Streams (Sync Config)](
 ## Troubleshooting
 
 - **The container exits at startup:** To see which setting caused the error, run `docker logs powersync-dashboard` for `docker run` or `docker compose logs dashboard` for Docker Compose. For the CLI's Docker stack, run the Docker Compose command in `powersync/docker`.
-- **"Can't Reach the PowerSync Service":** The dashboard container can't connect to `POWERSYNC_ADMIN_URL`. Check that the container is on the Service's Docker network and that the URL is correct.
+- **"Can't Reach the PowerSync Service":** The dashboard container can't connect to `POWERSYNC_ADMIN_URL`. Check that the URL matches where your Service runs, as described in the Choose the Service URLs step. If the URL uses `localhost`, it points to the dashboard container itself. If the Service runs in a container, check that the dashboard is on the Service's Docker network.
 
 ## Image Versions
 

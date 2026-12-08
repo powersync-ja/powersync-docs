@@ -8,9 +8,9 @@ description: "Exclude MongoDB documents before the PowerSync Service stores and 
   **Availability**: MongoDB replication pre-filtering is available on the [Team and Enterprise plans](https://www.powersync.com/pricing) of PowerSync Cloud and in the [Enterprise Self-Hosted Edition](/intro/self-hosting#enterprise-self-hosted-edition).
 </Note>
 
-Replication pre-filtering limits which documents from your MongoDB source database enter PowerSync [bucket storage](/architecture/powersync-service#bucket-storage). Use it when your instance needs only a subset of a collection, such as documents for specified regions during a phased rollout. Pre-filtering can speed up initial replication: with suitable indexes in the source database, the initial snapshot reads only matching documents.
+Replication pre-filtering limits which documents from your MongoDB source database enter PowerSync [bucket storage](/architecture/powersync-service#bucket-storage). Use it when your instance needs only a subset of a collection, such as documents for specified regions during a phased rollout. Pre-filtering can speed up initial replication, when the Service copies the existing data from your source database. With suitable indexes, the Service reads only the matching documents.
 
-Define filters in your Sync Config under `config.source_table_options`. The Service applies them during the initial snapshot and ongoing change-stream replication, before evaluating Sync Streams queries. A filter applies to the whole instance, independently of which client connects.
+Define filters in your Sync Config under `config.source_table_options`. The Service applies them during initial replication and ongoing change-stream replication, before evaluating Sync Streams queries. A filter applies to the whole instance, independently of which client connects. Validation warnings and Service logs also refer to initial replication as the snapshot.
 
 <Warning>
   Pre-filters do not define client authorization. Keep the [Sync Streams query filters](/sync/streams/queries) that control which documents each client can access. A document excluded by a pre-filter is unavailable to every client, even if a Sync Streams query would select it.
@@ -23,7 +23,8 @@ Define filters in your Sync Config under `config.source_table_options`. The Serv
 - MongoDB 7.0 or later as source database. Azure DocumentDB is not supported for pre-filtering.
 - [Post Images](/configuration/source-db/setup#post-images) set to **Auto-Configure** (`post_images: auto_configure`) or **Read-only** (`post_images: read_only`). Pre-filtering does not support `post_images: off`.
 - With **Auto-Configure**, grant the Service permission to enable `changeStreamPreAndPostImages`. With **Read-only**, enable it yourself on every replicated collection. See [MongoDB Permissions](/configuration/source-db/setup#mongodb-permissions).
-- Indexes in your source database that support your filters. Create them before deploying the Sync Config, because the initial snapshot starts after deployment.
+- Indexes in your source database that support your filters. Create them before deploying the Sync Config, because initial replication starts after deployment.
+- If a filter has an `$in` list with more than 50 values and the Service connects with a custom role, grant that role the `listIndexes` privilege on the source database. See [Large `$in` Filters](#large-in-filters) and [MongoDB Permissions](/configuration/source-db/setup#privileges-required-self-hosted-or-custom-roles).
 
 ## Configure Pre-filtering
 
@@ -40,7 +41,7 @@ This example replicates only `todos` with an explicit `archived: false` field. E
     );
     ```
 
-    The filtered field narrows the snapshot query. The final `_id` key lets MongoDB return each snapshot page in `_id` order without sorting all matching documents again. See [Snapshot Indexes](#snapshot-indexes) for filters on multiple fields.
+    During initial replication, the Service reads matching documents in `_id` order, one batch at a time. The filtered field narrows that query, and the final `_id` key lets MongoDB return each batch in order without sorting all matching documents again. See [Indexes for Initial Replication](#indexes-for-initial-replication) for filters on multiple fields.
   </Step>
   <Step title="Add the Filter to Your Sync Config">
     ```yaml
@@ -62,9 +63,9 @@ This example replicates only `todos` with an explicit `archived: false` field. E
     This filter excludes documents where `archived` is missing. Set `archived: false` explicitly on every document you want to replicate.
   </Step>
   <Step title="Deploy Your Sync Config">
-    Deploy the Sync Config as you normally would. For PowerSync Cloud, use the [Dashboard or CLI](/intro/setup-guide#deploy-your-configuration). For self-hosted instances, see [Update Sync Streams](/maintenance-ops/self-hosting/update-sync-rules). Adding, changing, or removing filters forces a full reprocess: the Service creates a new replication stream and snapshots all replicated collections. Allow for that work when planning the deployment.
+    Deploy the Sync Config as you normally would. For PowerSync Cloud, use the [Dashboard or CLI](/intro/setup-guide#deploy-your-configuration). For self-hosted instances, see [Update Sync Streams](/maintenance-ops/self-hosting/update-sync-rules). Adding, changing, or removing filters forces a full reprocess: the Service creates a new replication stream and runs initial replication again for all replicated collections. Allow for that work when planning the deployment.
 
-    Validate the Sync Config before you deploy it. Use the **Validate** button in the Dashboard, `powersync validate` in the [CLI](/tools/cli), or the `/api/sync-rules/v1/validate` endpoint for self-hosted instances. If validation reports an inefficient snapshot index, create the recommended index before deployment. Index warnings are advisory and do not block deployment.
+    Validate the Sync Config before you deploy it. Use the **Validate** button in the Dashboard, `powersync validate` in the [CLI](/tools/cli), or the `/api/sync-rules/v1/validate` endpoint for self-hosted instances. If validation reports an inefficient index, create the recommended index before deployment. Validation also warns when the Service cannot split initial replication for an `$in` filter with more than 200 values. See [Large `$in` Filters](#large-in-filters). Index warnings are advisory and do not block deployment.
   </Step>
 </Steps>
 
@@ -161,11 +162,11 @@ Use `mongodb_filter_expression: disabled` to exclude a collection from a wildcar
 
 These entries configure collections already selected by your Sync Streams queries. Each filter entry must apply to at least one collection name or pattern referenced by those queries. The entries do not cause additional collections to replicate.
 
-## Snapshot Indexes
+## Indexes for Initial Replication
 
-The Service does not create indexes. Without a suitable index, MongoDB can still scan many or all source documents during the snapshot, even though excluded documents do not enter bucket storage.
+The Service does not create indexes. Without a suitable index, MongoDB can still scan many or all source documents during initial replication, even though excluded documents do not enter bucket storage. The same applies when the Service copies a collection that did not exist when you deployed the Sync Config.
 
-Create indexes on the filtered fields with `_id` as the final key. Use `collation: { locale: 'simple' }`, because filtered snapshots use this collation. For example, a filter on `region_id` can use:
+Create indexes on the filtered fields with `_id` as the final key. Use `collation: { locale: 'simple' }`, because the Service queries filtered collections with this collation during initial replication. For example, a filter on `region_id` can use:
 
 ```javascript
 db.orders.createIndex(
@@ -179,17 +180,58 @@ For filters on multiple fields:
 - `$or` needs a suitable index for every branch. An unindexed branch can cause a collection scan for the whole filter.
 - `$and` can use an index on one term. Prefer the most selective term. For an `$and` of equality conditions, a compound index on those fields followed by `_id` can narrow the scan further.
 
-For an empty collection, validation checks the available index definitions. This confirms whether a compatible index exists, but it cannot confirm which query plan MongoDB will choose with data. After you populate the collection, [validate the Sync Config](#configure-pre-filtering) again to check the snapshot query plan.
+For an empty collection, validation checks the available index definitions. This confirms whether a compatible index exists, but it cannot confirm which query plan MongoDB will choose with data. After you populate the collection, [validate the Sync Config](#configure-pre-filtering) again to check the query plan for initial replication.
 
-An index on only the filtered field can require MongoDB to read and sort all matching documents for every snapshot page. Including `_id` avoids that repeated work. MongoDB may still choose an `_id` index scan when a filter matches a large fraction of the collection.
+An index on only the filtered field can require MongoDB to read and sort all matching documents for every batch. Including `_id` avoids that repeated work. MongoDB may still choose an `_id` index scan when a filter matches a large fraction of the collection, or when an `$in` list has many values. For the second case, see [Large `$in` Filters](#large-in-filters).
 
 For index options, see MongoDB's [`createIndex()` reference](https://www.mongodb.com/docs/manual/reference/method/db.collection.createIndex/).
 
-## Snapshot Progress
+### Large `$in` Filters
 
-For a filtered collection, the snapshot total counts only documents that match the pre-filter. The Service first tries to count matching documents within a timeout. If that count fails or times out, the Service estimates the total by sampling the collection. If sampling also fails, no total is available.
+If a filter's `$in` list has more than 50 values, PowerSync Service version 1.31.1 and later split initial replication of the collection into partitions of up to 50 values each and copy them one after another. MongoDB can then serve each partition's query from your index. Without the split, a filter with more than 200 `$in` values, and sometimes fewer, can make replication queries inefficient enough to time out. Because the Service retries the same query, this can stall replication indefinitely.
 
-The total can therefore be approximate or unavailable while the snapshot continues. An unavailable total does not indicate that replication has stopped.
+The Service splits a filter that is a top-level `$in`, or an `$and` with exactly one `$in` term. It does not split other filters, such as an `$in` inside `$or`. An `$in` on `_id` does not need a split, because the `_id` index already returns it in order.
+
+The Service needs both of the following when it starts copying the collection, so set them up before you deploy the Sync Config:
+
+- An index such as `{ region_id: 1, _id: 1 }`, with the `$in` field followed by `_id`. Use the simple collation, as in [Indexes for Initial Replication](#indexes-for-initial-replication). The index must not be hidden, partial, or sparse.
+- The `listIndexes` privilege, so the Service can find the index. The built-in `read` role includes it. If the Service connects with a custom role, grant it on the source database. See [MongoDB Permissions](/configuration/source-db/setup#privileges-required-self-hosted-or-custom-roles).
+
+For an `$and` filter, the index can also include fields that the `$and` fixes with `$eq`, before `_id`. No other fields can come before `_id`. For example, the following filter also fixes `tenant`:
+
+```yaml
+config:
+  edition: 3
+  source_table_options:
+    orders:
+      mongodb_filter_expression:
+        $and:
+          - $eq: ['$$doc.tenant', 'tenant-1']
+          - $in: ['$$doc.region_id', ['region-001', 'region-002', 'region-003']] # List every region ID to replicate
+```
+
+When the list has more than 50 values, this index allows the split:
+
+```javascript
+db.orders.createIndex(
+  { tenant: 1, region_id: 1, _id: 1 },
+  { collation: { locale: 'simple' } }
+);
+```
+
+An index on only `tenant`, such as `{ tenant: 1, _id: 1 }`, does not allow the split, because every partition would read all of that tenant's documents.
+
+If a requirement is missing and the `$in` list has more than 200 values, validation warns and says what to add. If the privilege is missing, replication also logs a warning that starts with `MongoDB pre-filter snapshot of <namespace>: The pre-filter $in on <field> has <n> values`. These warnings do not block deployment or replication: initial replication continues without a split. With 200 or fewer values, neither warning appears. To confirm the split, look for `partition <i>/<N>` in the [progress messages](#initial-replication-progress).
+
+If initial replication is already running without a split, for example because its queries keep timing out, create the index or grant `listIndexes`. The Service decides whether to split a collection each time it starts or resumes copying it, including when it retries after a timeout. If that decision changes, the Service copies the collection again from the beginning and logs `Restarting snapshot of <table>: <reason>`. The Service does not store already copied documents again, so the restart repeats only the reads.
+
+## Initial Replication Progress
+
+For a filtered collection, the progress total counts only documents that match the pre-filter. The Service first tries to count matching documents within a timeout. If that count fails or times out, the Service estimates the total by sampling the collection. If sampling also fails, no total is available.
+
+The total can therefore be approximate or unavailable while initial replication continues. An unavailable total does not indicate that replication has stopped.
+
+For a collection split into [partitions](#large-in-filters), the total still covers the whole filter. Progress messages also show `partition <i>/<N>`, the partition being copied and the number of partitions. See [Snapshot Progress](/debugging/log-reference#snapshot-progress) in the log reference.
 
 ## Changes to Filtered Documents
 

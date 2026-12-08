@@ -45,7 +45,7 @@ The full API Reference can be found here:
 The **TanStack DB** integration lets you use [TanStack DB](https://tanstack.com/db/latest) collections backed by PowerSync. In-memory collections stay in sync with PowerSync's SQLite database for offline-first, reactive data and [backend sync](/handling-writes/write-path/overview).
 
 <Note>
-  The PowerSync TanStack DB collection is currently in an [Alpha](/resources/feature-status) release.
+  The SQLite collection (`@tanstack/powersync-db-collection`) is in [Beta](/resources/feature-status). The in-memory collection (`@tanstack/powersync-direct-db-collection`) is in [Alpha](/resources/feature-status).
 </Note>
 
 ### Quick Start
@@ -129,4 +129,89 @@ PowerSync works with all TanStack DB framework adapters:
 </Card>
 
 <Card title="@tanstack/powersync-db-collection | TanStack DB API Reference" icon="book" horizontal href="https://tanstack.com/db/latest/docs/reference/powersync-db-collection/index">
+</Card>
+
+### In-Memory Collection (Without SQLite)
+
+`@tanstack/powersync-direct-db-collection` syncs TanStack DB collections straight from PowerSync [Sync Streams](/sync/streams/overview), without a local SQLite database. Your app skips loading the SQLite WebAssembly module and workers, which add over 1 MB.
+
+Data only lives in memory. It downloads again on every page load, the app can't work offline, and other tabs only see your writes after they sync back. It suits web apps with small amounts of data. If you need offline support, use the SQLite collection above.
+
+#### Quick Start
+
+Install the package with a TanStack DB framework adapter. You don't need a PowerSync SDK.
+
+<Tabs>
+  <Tab title="npm">
+    ```bash
+    npm install @tanstack/powersync-direct-db-collection @tanstack/react-db
+    ```
+  </Tab>
+  <Tab title="yarn">
+    ```bash
+    yarn add @tanstack/powersync-direct-db-collection @tanstack/react-db
+    ```
+  </Tab>
+  <Tab title="pnpm">
+    ```bash
+    pnpm install @tanstack/powersync-direct-db-collection @tanstack/react-db
+    ```
+  </Tab>
+</Tabs>
+
+Create one `PowerSyncClient` for your app, then one collection per table:
+
+- `getToken` returns a PowerSync JWT for the current user. See [Authentication](/configuration/auth/overview).
+- `streams` lists the Sync Streams the collection subscribes to while it's in use.
+- `parse` validates each synced row and converts it to your app's type.
+
+```ts
+import { createCollection } from '@tanstack/react-db';
+import { PowerSyncClient, powerSyncCollectionOptions } from '@tanstack/powersync-direct-db-collection';
+import { z } from 'zod';
+
+// One client per app. Collections share its connection.
+export const powerSync = new PowerSyncClient({
+  endpoint: 'https://<instance-id>.powersync.journeyapps.com',
+  getToken: async (signal) => {
+    const response = await fetch('/api/powersync-token', { signal });
+    return (await response.json()).token;
+  }
+});
+
+const Todo = z.object({
+  id: z.string(),
+  list_id: z.string(),
+  description: z.string(),
+  completed: z.coerce.boolean()
+});
+type Todo = z.infer<typeof Todo>;
+
+export const todosCollection = createCollection(
+  powerSyncCollectionOptions<Todo>({
+    client: powerSync,
+    table: 'todos',
+    streams: [{ name: 'user_todos' }],
+    parse: (row) => Todo.parse(row),
+    // Upload to your backend, then wait for the change to sync back.
+    onInsert: async ({ transaction, collection }) => {
+      const response = await fetch('/api/todos', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(transaction.mutations.map((m) => m.modified))
+      });
+      if (!response.ok) throw new Error(`Upload failed: ${response.status}`);
+      await collection.utils.confirmWrites();
+    }
+  })
+);
+```
+
+The client connects when you first query a collection. The collection is ready once the Service has sent a full snapshot of its streams.
+
+There's no upload queue like in the SQLite collection. TanStack DB applies writes locally right away and calls your `onInsert`, `onUpdate`, and `onDelete` handlers to upload them. After the upload, call `confirmWrites()` to wait until the change syncs back. If a handler throws, the write is rolled back.
+
+For on-demand subscriptions, connection status, errors, and all options, see the TanStack DB docs:
+
+<Card title="PowerSync In-Memory Collection | TanStack DB Docs" icon="book" horizontal href="https://tanstack.com/db/latest/docs/collections/powersync-direct-collection">
 </Card>

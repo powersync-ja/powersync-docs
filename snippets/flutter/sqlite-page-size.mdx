@@ -1,0 +1,33 @@
+This example uses the native `sqlite3` package on Android, iOS, and desktop. Pass the same writable path you use for your PowerSync database.
+
+```dart
+import 'package:powersync/powersync.dart';
+import 'package:sqlite3/sqlite3.dart' as sqlite;
+
+const pageSize16k = 16384;
+
+void setPageSize(String path) {
+  final connection = sqlite.sqlite3.open(path);
+  try {
+    Object? pragma(String sql, String column) =>
+        connection.select(sql).single[column];
+
+    if (pragma('PRAGMA page_size', 'page_size') == pageSize16k) return;
+
+    if (pragma('PRAGMA journal_mode', 'journal_mode') == 'wal' &&
+        pragma('PRAGMA journal_mode = DELETE', 'journal_mode') != 'delete') {
+      throw StateError('Could not switch SQLite out of WAL mode.');
+    }
+    connection.execute('PRAGMA page_size = $pageSize16k');
+    connection.execute('VACUUM');
+    if (pragma('PRAGMA page_size', 'page_size') != pageSize16k) {
+      throw StateError('SQLite did not adopt 16 KiB pages.');
+    }
+  } finally {
+    connection.close();
+  }
+}
+
+setPageSize(databasePath);
+final db = PowerSyncDatabase(schema: schema, path: databasePath);
+```

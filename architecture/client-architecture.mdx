@@ -54,15 +54,15 @@ It is possible for different [buckets](/architecture/powersync-service#bucket-sy
 
 SQLite can't attach triggers to views, so triggers that react to changes in a table go on its `ps_data__<table>` table. Apps use these triggers, for example, to keep a [full-text search](/client-sdks/full-text-search) index up to date or to [delete related rows](/client-sdks/cascading-delete).
 
-The client SDK runs these triggers for local writes and for synced changes:
+{/* TODO: Add the minimum SDK versions that ship powersync-sqlite-core#236 before publishing. */}
 
-| Change | Trigger that runs |
-| --- | --- |
-| A new row is inserted | `INSERT` |
-| An existing row is updated | `UPDATE`. The row keeps its `rowid`. |
-| A row is deleted | `DELETE` |
+Synced changes run the same triggers as local writes. When a synced change updates an existing row, `UPDATE` triggers run and the row keeps its `rowid`. Older SDK versions replaced the row instead. This gave the row a new `rowid` and ran `INSERT` triggers, and on some SDKs `DELETE` triggers, instead of `UPDATE` triggers.
 
-{/* TODO: Add the minimum SDK versions that ship powersync-sqlite-core#236 and confirm the recursive_triggers versions (Dart 2.6.3, Kotlin 1.16.2, Swift 1.17.2, Rust 0.2.1) before publishing. */}
+The client SDK applies the latest state of each row, not every change made on the server. For example, if a row is deleted and created again on the server while the client is offline, the client applies one update. `UPDATE` triggers run instead of `DELETE` and `INSERT` triggers.
+
+A row that the client removes and later downloads again is inserted as a new row, so it can get a new `rowid`. For example, this happens when a Sync Stream subscription [expires](/sync/streams/client-usage#ttl-time-to-live) and the app subscribes to it again. To identify a row across these changes, use its `id`.
+
+{/* TODO: Confirm the recursive_triggers versions (Dart 2.6.3, Kotlin 1.16.2, Swift 1.17.2, Rust 0.2.1) before publishing. */}
 
 Every client SDK also enables [`PRAGMA recursive_triggers`](https://www.sqlite.org/pragma.html#pragma_recursive_triggers). As a result, when a `REPLACE` statement replaces an existing row, SQLite runs the `DELETE` triggers for the old row and then the `INSERT` triggers for the new row. A trigger that writes to its own table can also run itself again.
 

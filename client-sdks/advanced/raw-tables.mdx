@@ -194,7 +194,12 @@ mySchema.withRawTables({
   // the table name from the backend source database as sent by the PowerSync Service.
   todo_lists: {
     put: {
-      sql: 'INSERT OR REPLACE INTO todo_lists (id, created_by, title, content) VALUES (?, ?, ?, ?)',
+      sql: `INSERT INTO todo_lists (id, created_by, title, content)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+              created_by = excluded.created_by,
+              title = excluded.title,
+              content = excluded.content`,
       params: ['Id', { Column: 'created_by' }, { Column: 'title' }, { Column: 'content' }]
     },
     delete: {
@@ -214,7 +219,12 @@ final schema = Schema(const [], rawTables: const [
     // the table name from the backend source database as sent by the PowerSync Service.
     name: 'todo_lists',
     put: PendingStatement(
-      sql: 'INSERT OR REPLACE INTO todo_lists (id, created_by, title, content) VALUES (?, ?, ?, ?)',
+      sql: '''INSERT INTO todo_lists (id, created_by, title, content)
+              VALUES (?, ?, ?, ?)
+              ON CONFLICT(id) DO UPDATE SET
+                created_by = excluded.created_by,
+                title = excluded.title,
+                content = excluded.content''',
       params: [
         .id(),
         .column('created_by'),
@@ -240,7 +250,12 @@ val schema = Schema(listOf(
     // the table name from the backend database as sent by the PowerSync Service.
     name = "todo_lists",
     put = PendingStatement(
-      "INSERT OR REPLACE INTO todo_lists (id, created_by, title, content) VALUES (?, ?, ?, ?)",
+      """INSERT INTO todo_lists (id, created_by, title, content)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           created_by = excluded.created_by,
+           title = excluded.title,
+           content = excluded.content""",
       listOf(
         PendingStatementParameter.Id,
         PendingStatementParameter.Column("created_by"),
@@ -260,7 +275,14 @@ val schema = Schema(listOf(
 let lists = RawTable(
     name: "todo_lists",
     put: PendingStatement(
-        sql: "INSERT OR REPLACE INTO todo_lists (id, created_by, title, content) VALUES (?, ?, ?, ?)",
+        sql: """
+            INSERT INTO todo_lists (id, created_by, title, content)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+              created_by = excluded.created_by,
+              title = excluded.title,
+              content = excluded.content
+            """,
         parameters: [.id, .column("created_by"), .column("title"), .column("content")]
     ),
     delete: PendingStatement(
@@ -277,7 +299,12 @@ let schema = Schema(lists)
 var lists = new RawTable(
     name: "todo_lists",
     put: new PendingStatement(
-        "INSERT OR REPLACE INTO todo_lists (id, created_by, title, content) VALUES (?, ?, ?, ?)",
+        @"INSERT INTO todo_lists (id, created_by, title, content)
+          VALUES (?, ?, ?, ?)
+          ON CONFLICT(id) DO UPDATE SET
+            created_by = excluded.created_by,
+            title = excluded.title,
+            content = excluded.content",
         [
             PendingStatementParameter.Id,
             PendingStatementParameter.Column("created_by"),
@@ -300,7 +327,12 @@ pub fn app_schema() -> Schema {
     let lists = RawTable::with_statements(
       "todo_lists",
       PendingStatement {
-          sql: "INSERT OR REPLACE INTO todo_lists (id, created_by, title, content) VALUES (?, ?, ?, ?)".into(),
+          sql: "INSERT INTO todo_lists (id, created_by, title, content)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                  created_by = excluded.created_by,
+                  title = excluded.title,
+                  content = excluded.content".into(),
           params: vec![
               PendingStatementValue::Id,
               PendingStatementValue::Column("created_by".into()),
@@ -322,14 +354,6 @@ pub fn app_schema() -> Schema {
 </CodeGroup>
 
 After adding raw tables to the schema, you're also responsible for creating them by executing the corresponding `CREATE TABLE` statement before `connect()`-ing the database.
-
-<Note>
-  If your raw table has its own triggers or foreign keys, use an upsert (`INSERT ... ON CONFLICT(id) DO UPDATE SET`) in the `put` statement instead.
-
-  When a synced change updates an existing row, `INSERT OR REPLACE` deletes the row and inserts a new one. As a result, the row gets a new rowid, `DELETE` and `INSERT` triggers run instead of `UPDATE` triggers, and `ON DELETE CASCADE` foreign keys delete the child rows.
-
-  Triggers used to [capture local writes](#capture-local-writes-with-triggers) are not affected. The client SDK ignores writes to `powersync_crud` while applying synced data.
-</Note>
 
 ### Capture Local Writes with Triggers
 
@@ -531,7 +555,6 @@ Raw tables support advanced table constraints including foreign keys. When enabl
 1. While PowerSync will always apply synced data in a transaction, there is no way to control the order in which rows get applied. For this reason, foreign keys need to be configured with `DEFERRABLE INITIALLY DEFERRED`.
 2. When using [stream priorities](/sync/streams/prioritized-sync), you need to ensure you don't have foreign keys from high-priority rows to lower-priority data. PowerSync applies data in one transaction per priority, so these foreign keys would not work.
 3. As usual when using foreign keys, note that they need to be explicitly enabled with `pragma foreign_keys = on`.
-4. If a foreign key uses `ON DELETE CASCADE`, use an upsert in the `put` statement of the parent table. An `INSERT OR REPLACE` statement deletes the parent row before it inserts it again, so SQLite deletes the child rows on every synced change to the parent row.
 
 ## Local-Only Columns
 
@@ -624,11 +647,11 @@ let raw_table = RawTable::with_schema("todo_lists", {
 
 ### With Explicit Statements
 
-The standard raw table setup requires modifications to support local-only columns:
+To support local-only columns with explicit statements, the `put` statement and the triggers need to handle synced and local-only columns differently:
 
-#### Use Upsert Instead of INSERT OR REPLACE
+#### Upsert Only Synced Columns
 
-The `put` statement must use `INSERT ... ON CONFLICT(id) DO UPDATE SET` instead of `INSERT OR REPLACE`. `INSERT OR REPLACE` deletes and re-inserts the row, which resets local-only columns to their defaults on every sync update. An upsert only updates the specified synced columns, leaving local-only columns intact.
+The `put` statement must be an upsert (`INSERT ... ON CONFLICT(id) DO UPDATE SET`) that sets only synced columns, so that local-only columns keep their values. Do not use `INSERT OR REPLACE`: it deletes and re-inserts the row, which resets local-only columns to their defaults on every sync update.
 
 Only synced columns should be referenced in the `put` params. Local-only columns are omitted entirely:
 
@@ -865,7 +888,13 @@ mySchema.withRawTables({
   // the table name from the backend source database as sent by the PowerSync Service.
   todo_lists: {
     put: {
-      sql: 'INSERT OR REPLACE INTO todo_lists (id, created_by, title, content, _extra) VALUES (?, ?, ?, ?, ?)',
+      sql: `INSERT INTO todo_lists (id, created_by, title, content, _extra)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+              created_by = excluded.created_by,
+              title = excluded.title,
+              content = excluded.content,
+              _extra = excluded._extra`,
       params: ['Id', { Column: 'created_by' }, { Column: 'title' }, { Column: 'content' }, 'Rest']
     },
     delete: ...
@@ -878,7 +907,13 @@ final schema = Schema(const [], rawTables: const [
   RawTable(
     name: 'todo_lists',
     put: PendingStatement(
-      sql: 'INSERT OR REPLACE INTO todo_lists (id, created_by, title, content, _extra) VALUES (?, ?, ?, ?, ?)',
+      sql: '''INSERT INTO todo_lists (id, created_by, title, content, _extra)
+              VALUES (?, ?, ?, ?, ?)
+              ON CONFLICT(id) DO UPDATE SET
+                created_by = excluded.created_by,
+                title = excluded.title,
+                content = excluded.content,
+                _extra = excluded._extra''',
       params: [
         .id(),
         .column('created_by'),
@@ -897,7 +932,13 @@ val schema = Schema(listOf(
   RawTable(
     name = "todo_lists",
     put = PendingStatement(
-      "INSERT OR REPLACE INTO todo_lists (id, created_by, title, content, _extra) VALUES (?, ?, ?, ?, ?)",
+      """INSERT INTO todo_lists (id, created_by, title, content, _extra)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           created_by = excluded.created_by,
+           title = excluded.title,
+           content = excluded.content,
+           _extra = excluded._extra""",
       listOf(
         PendingStatementParameter.Id,
         PendingStatementParameter.Column("created_by"),
@@ -915,7 +956,15 @@ val schema = Schema(listOf(
 let lists = RawTable(
     name: "todo_lists",
     put: PendingStatement(
-        sql: "INSERT OR REPLACE INTO todo_lists (id, created_by, title, content, _extra) VALUES (?, ?, ?, ?, ?)",
+        sql: """
+            INSERT INTO todo_lists (id, created_by, title, content, _extra)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+              created_by = excluded.created_by,
+              title = excluded.title,
+              content = excluded.content,
+              _extra = excluded._extra
+            """,
         parameters: [.id, .column("created_by"), .column("title"), .column("content"), .rest]
     ),
     delete: ...
@@ -926,7 +975,13 @@ let lists = RawTable(
 var lists = new RawTable(
     name: "todo_lists",
     put: new PendingStatement(
-        "INSERT OR REPLACE INTO todo_lists (id, created_by, title, content, _extra) VALUES (?, ?, ?, ?, ?)",
+        @"INSERT INTO todo_lists (id, created_by, title, content, _extra)
+          VALUES (?, ?, ?, ?, ?)
+          ON CONFLICT(id) DO UPDATE SET
+            created_by = excluded.created_by,
+            title = excluded.title,
+            content = excluded.content,
+            _extra = excluded._extra",
         [
             PendingStatementParameter.Id,
             PendingStatementParameter.Column("created_by"),
@@ -944,7 +999,13 @@ use powersync::schema::{PendingStatement, PendingStatementValue, RawTable, Schem
 let lists = RawTable::with_statements(
     "todo_lists",
     PendingStatement {
-        sql: "INSERT OR REPLACE INTO todo_lists (id, created_by, title, content, _extra) VALUES (?, ?, ?, ?, ?)".into(),
+        sql: "INSERT INTO todo_lists (id, created_by, title, content, _extra)
+              VALUES (?, ?, ?, ?, ?)
+              ON CONFLICT(id) DO UPDATE SET
+                created_by = excluded.created_by,
+                title = excluded.title,
+                content = excluded.content,
+                _extra = excluded._extra".into(),
         params: vec![
             PendingStatementValue::Id,
             PendingStatementValue::Column("created_by".into()),

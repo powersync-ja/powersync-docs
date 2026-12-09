@@ -171,20 +171,35 @@ Otherwise, use the PowerSync SQLite Collection. For React Native apps, also use 
       </Tab>
     </Tabs>
 
-    Create one `PowerSyncClient` for your app, then create a collection for each table. All collections that use the same client share one connection to the PowerSync Service.
+    Create one `PowerSyncClient` for your app. All collections that use the same client share one connection to the PowerSync Service.
+
+    - `endpoint` is your PowerSync Service URL.
+    - `getToken` returns a PowerSync JWT for the current user. See [Authentication](/configuration/auth/overview).
 
     ```ts
-    import { createCollection } from '@tanstack/react-db';
-    import { PowerSyncClient, powerSyncCollectionOptions } from '@tanstack/powersync-direct-db-collection';
+    import { PowerSyncClient } from '@tanstack/powersync-direct-db-collection';
     
     export const powerSync = new PowerSyncClient({
       endpoint: 'https://<your-instance>.powersync.journeyapps.com',
-      // Return a PowerSync JWT for the current user
       getToken: async (signal) => {
         const response = await fetch('/api/powersync-token', { signal });
         return (await response.json()).token;
       }
     });
+    ```
+
+    Then create a collection for each table:
+
+    - `client` is the `PowerSyncClient` from above.
+    - `table` is the table name, as it appears in your Sync Streams.
+    - `streams` lists the Sync Streams the collection subscribes to while it's in use.
+    - `parse` converts each synced row into your app's type.
+    - `onInsert`, `onUpdate` and `onDelete` send writes to your backend API. See [Writing Data](#writing-data).
+
+    ```ts
+    import { createCollection } from '@tanstack/react-db';
+    import { powerSyncCollectionOptions } from '@tanstack/powersync-direct-db-collection';
+    import { powerSync } from './powersync';
     
     type Todo = { id: string; list_id: string; description: string; completed: boolean };
     
@@ -192,9 +207,7 @@ Otherwise, use the PowerSync SQLite Collection. For React Native apps, also use 
       powerSyncCollectionOptions<Todo>({
         client: powerSync,
         table: 'todos',
-        // Sync Streams to subscribe to while the collection is in use
         streams: [{ name: 'user_todos' }],
-        // Converts each synced row into your app's type
         parse: (row) => ({
           id: String(row.id),
           list_id: String(row.list_id),
@@ -216,7 +229,9 @@ Otherwise, use the PowerSync SQLite Collection. For React Native apps, also use 
     );
     ```
 
-    `parse` converts each synced row into your app's type, for example integers into booleans. It must return the same `id`. If `parse` throws, sync stops, so make sure your backend only writes rows that `parse` accepts.
+    `parse` converts each synced row into your app's type, for example integers into booleans. It must return the same `id`. If `parse` throws or changes the `id`, the collection stops syncing. Other collections on the same client keep syncing. Make sure your backend only writes rows that `parse` accepts.
+
+    If a collection stops during its first load, its status becomes `error` and `preload()` rejects. If it stops later, it keeps its rows and its `ready` status, and `collection.health` shows the error. After the row is fixed in your source database, call `collection.reload()` to resume syncing.
 
     You don't call `connect()`: the client connects when a collection is first queried, and disconnects when no subscriptions remain. To subscribe only to the data that active live queries need, pass `getSubscriptions` instead of `streams`. See [On-Demand Sync](https://tanstack.com/db/latest/docs/collections/powersync-direct-collection#on-demand-sync).
 

@@ -43,7 +43,7 @@ The Self-Hosted Dashboard runs as a Docker container next to your PowerSync Serv
 
 <Tabs>
   <Tab title="CLI">
-    If you run the Service with the [PowerSync CLI](/tools/cli)'s Docker stack (`powersync docker configure`), the CLI adds the dashboard to the stack and creates its API token. Requires PowerSync CLI 0.10.6 or later.
+    If you run the Service with the [PowerSync CLI](/tools/cli)'s Docker stack (`powersync docker configure`), the CLI adds the dashboard to the stack and creates its API token. Requires PowerSync CLI 0.10.7 or later.
 
     <Steps>
       <Step title="Add the Dashboard to Your Stack">
@@ -72,8 +72,8 @@ The Self-Hosted Dashboard runs as a Docker container next to your PowerSync Serv
     | Variable | Default | Description |
     | --- | --- | --- |
     | `PS_DASHBOARD_PORT` | `8090` | Host port for the dashboard. The stack binds it to `127.0.0.1`, so only your machine can reach the dashboard. |
-    | `PS_DASHBOARD_ADMIN_URL` | `http://powersync:8080` | Sets [`POWERSYNC_ADMIN_URL`](#configuration), the Service URL that the dashboard container uses to reach the Service API. |
-    | `PS_DASHBOARD_CLIENT_URL` | `http://localhost:8080` | Sets [`POWERSYNC_CLIENT_URL`](#configuration), the Service URL that your apps connect to. Sync Test connects to it from your browser. |
+    | `PS_DASHBOARD_ADMIN_URL` | `http://powersync:8080` | Sets [`POWERSYNC_API_URL`](#configuration), the Service URL that the dashboard container uses to reach the Service's Admin API. |
+    | `PS_DASHBOARD_CLIENT_URL` | `http://localhost:8080` | Sets [`POWERSYNC_INSTANCE_URL`](#configuration), the Service URL that your apps connect to. Sync Test connects to it from your browser. |
 
     Both URL defaults use the port in `PS_PORT` if you set it.
   </Tab>
@@ -95,10 +95,10 @@ The Self-Hosted Dashboard runs as a Docker container next to your PowerSync Serv
             ```
           </Tab>
           <Tab title="docker run">
-            Generate a token and save it in `powersync_admin_token`. Keep this file out of version control.
+            Generate a token and save it in `powersync_api_token`. Keep this file out of version control.
 
             ```bash
-            openssl rand -hex 32 > powersync_admin_token
+            openssl rand -hex 32 > powersync_api_token
             ```
           </Tab>
         </Tabs>
@@ -115,7 +115,7 @@ The Self-Hosted Dashboard runs as a Docker container next to your PowerSync Serv
         The Service reads the token value from the `PS_DASHBOARD_TOKEN` environment variable when it starts.
       </Step>
       <Step title="Start the Dashboard">
-        The examples assume that the dashboard runs on the same Docker network as a Service container named `powersync`, and that your apps connect to the Service at `http://localhost:8080`. If your setup differs, change `POWERSYNC_ADMIN_URL` and `POWERSYNC_CLIENT_URL` as described in [Configuration](#configuration).
+        The examples assume that the dashboard runs on the same Docker network as a Service container named `powersync`, and that your apps connect to the Service at `http://localhost:8080`. If your setup differs, change `POWERSYNC_API_URL` and `POWERSYNC_INSTANCE_URL` as described in [Configuration](#configuration).
 
         <Tabs>
           <Tab title="Docker Compose">
@@ -130,17 +130,17 @@ The Self-Hosted Dashboard runs as a Docker container next to your PowerSync Serv
             ```
           </Tab>
           <Tab title="docker run">
-            Recreate your Service container with your existing command, and add `-e PS_DASHBOARD_TOKEN="$(cat powersync_admin_token)"` before the image name. Then start the dashboard:
+            Recreate your Service container with your existing command, and add `-e PS_DASHBOARD_TOKEN="$(cat powersync_api_token)"` before the image name. Then start the dashboard:
 
             ```bash
             docker run -d --name powersync-dashboard \
               --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges \
               --network powersync-network \
               -p 127.0.0.1:8090:8080 \
-              -e POWERSYNC_ADMIN_URL=http://powersync:8080 \
-              -e POWERSYNC_CLIENT_URL=http://localhost:8080 \
-              -e POWERSYNC_ADMIN_TOKEN_FILE=/run/secrets/powersync_admin_token \
-              -v "$PWD/powersync_admin_token:/run/secrets/powersync_admin_token:ro" \
+              -e POWERSYNC_API_URL=http://powersync:8080 \
+              -e POWERSYNC_INSTANCE_URL=http://localhost:8080 \
+              -e POWERSYNC_API_TOKEN_FILE=/run/secrets/powersync_api_token \
+              -v "$PWD/powersync_api_token:/run/secrets/powersync_api_token:ro" \
               powersync/powersync-dashboard:latest
             ```
 
@@ -159,18 +159,18 @@ The Self-Hosted Dashboard runs as a Docker container next to your PowerSync Serv
 
 The dashboard reads its configuration from environment variables. It needs two URLs for your Service, because the dashboard container and your browser reach the Service from different places:
 
-- `POWERSYNC_ADMIN_URL` is where the dashboard container reaches the Service API. The container sends these requests itself, so `localhost` in this URL means the dashboard container, not your machine. For example, use the container name on a shared Docker network (`http://powersync:8080`), the Service's fully qualified name in Kubernetes (`http://powersync.<namespace>.svc.cluster.local:8080`), or the Service's domain if it runs on another machine (`https://powersync.<your-domain>`).
-- `POWERSYNC_CLIENT_URL` is the URL your apps connect to, such as `http://localhost:8080` in local development. Read Setup and Write Setup include it in the code they generate, and Sync Test connects to it from your browser.
+- `POWERSYNC_API_URL` is where the dashboard container reaches the Service's Admin API. The container sends these requests itself, so `localhost` in this URL means the dashboard container, not your machine. For example, use the container name on a shared Docker network (`http://powersync:8080`), the Service's fully qualified name in Kubernetes (`http://powersync.<namespace>.svc.cluster.local:8080`), or the Service's domain if it runs on another machine (`https://powersync.<your-domain>`).
+- `POWERSYNC_INSTANCE_URL` is the URL your apps connect to, such as `http://localhost:8080` in local development. Read Setup and Write Setup include it in the code they generate, and Sync Test connects to it from your browser.
 
-If the Service runs on another machine, the dashboard sends its API token with every request. Use an `https` URL or a private network between the machines. If a private certificate authority signed the Service's certificate, mount its CA bundle and set `POWERSYNC_ADMIN_CA_FILE`.
+If the Service runs on another machine, the dashboard sends its API token with every request. Use an `https` URL or a private network between the machines. If a private certificate authority signed the Service's certificate, mount its CA bundle and set `POWERSYNC_API_CA_FILE`.
 
 | Variable | Required | Description |
 | --- | --- | --- |
-| `POWERSYNC_ADMIN_URL` | Yes | URL of the Service API as the dashboard container reaches it. |
-| `POWERSYNC_CLIENT_URL` | Yes | URL of the Service as your apps and your browser reach it. |
-| `POWERSYNC_ADMIN_TOKEN_FILE` | One of the token variables | Path to the file that contains the dashboard's API token. Use it to supply the token through a mounted secret. |
-| `POWERSYNC_ADMIN_TOKEN` | One of the token variables | The dashboard's API token. If you also set `POWERSYNC_ADMIN_TOKEN_FILE`, the dashboard uses the file. |
-| `POWERSYNC_ADMIN_CA_FILE` | No | CA bundle used to verify the certificate of an `https` Service URL. Defaults to the system bundle. |
+| `POWERSYNC_API_URL` | Yes | URL of the Service's Admin API as the dashboard container reaches it. |
+| `POWERSYNC_INSTANCE_URL` | Yes | URL of the Service as your apps and your browser reach it. |
+| `POWERSYNC_API_TOKEN_FILE` | One of the token variables | Path to the file that contains the dashboard's API token. Use it to supply the token through a mounted secret. |
+| `POWERSYNC_API_TOKEN` | One of the token variables | The dashboard's API token. If you also set `POWERSYNC_API_TOKEN_FILE`, the dashboard uses the file. |
+| `POWERSYNC_API_CA_FILE` | No | CA bundle used to verify the certificate of an `https` Service URL. Defaults to the system bundle. |
 | `POWERSYNC_SKIP_SERVICE_VERSION_CHECK` | No | Set to `true` to run against a Service earlier than v1.27.1, such as a development build. This combination is not tested, and some features may not work. Defaults to `false`. |
 
 ## Sync Config Management
@@ -189,7 +189,7 @@ For all the ways to update Sync Config, see [Update Sync Streams (Sync Config)](
 ## Troubleshooting
 
 - **The container exits at startup:** To see which setting caused the error, run `docker logs powersync-dashboard` for `docker run` or `docker compose logs dashboard` for Docker Compose. For the CLI's Docker stack, run the Docker Compose command in `powersync/docker`.
-- **"Can't Reach the PowerSync Service":** The dashboard container can't connect to `POWERSYNC_ADMIN_URL`. Check that the container can reach this URL, as described in [Configuration](#configuration). A `localhost` URL points to the dashboard container itself. If the Service runs in a container, check that the dashboard is on the Service's Docker network.
+- **"Can't Reach the PowerSync Service":** The dashboard container can't connect to `POWERSYNC_API_URL`. Check that the container can reach this URL, as described in [Configuration](#configuration). A `localhost` URL points to the dashboard container itself. If the Service runs in a container, check that the dashboard is on the Service's Docker network.
 
 ## Image Versions
 

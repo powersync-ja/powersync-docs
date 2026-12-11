@@ -1,0 +1,204 @@
+---
+title: "Self-Hosted Dashboard"
+description: "Check the health of your self-hosted PowerSync Service instance, manage its Sync Streams, and test what a user syncs in a web UI."
+sidebarTitle: "Dashboard"
+---
+
+import SelfHostedDashboardCompose from '/snippets/self-hosted-dashboard-compose.mdx';
+
+The Self-Hosted Dashboard runs as a Docker container next to your PowerSync Service. Each dashboard connects to one Service instance. It's open source under the Apache 2.0 license, and you can review its [source code on GitHub](https://github.com/powersync-ja/powersync-dashboard-self-hosted).
+
+## What It Provides
+
+- **Health:** See whether the Service reports errors or warnings, whether it can connect to your source database, whether replication is running, and which Sync Config version is active or deploying.
+- **Sync Streams:** Edit a draft of your Sync Config with autocomplete for your source database's tables and columns, validate it, and compare it with the deployed version. To decide whether to deploy from the editor or export the YAML, see [Sync Config Management](#sync-config-management).
+- **Sync Test:** Connect a client in your browser with a user's JWT and inspect what it syncs with PowerSync DevTools. Use it to verify your Sync Streams or to find out why data is missing for a user. See [Sync Test in the Self-Hosted Dashboard](/tools/sync-test#sync-test-in-the-self-hosted-dashboard).
+- **Read Setup:** Generate the [client-side schema](/intro/setup-guide#define-your-client-side-schema) based on your deployed [Sync Streams](/sync/streams/overview), and copy an [authenticator](/configuration/app-backend/client-side-integration#authenticator) so your app can connect and download data.
+- **Write Setup:** Set up a write endpoint and a [mutation uploader](/configuration/app-backend/client-side-integration#mutation-uploader) so your app's local mutations reach your source database.
+- **Settings:** Reprocess, which replicates all data from your source database again. All clients then download their data again. Use it to clear a large history of changes that compacting can't remove, as described in [Defragmenting Strategies](/maintenance-ops/compacting-buckets#defragmenting-strategies).
+
+<Frame caption="The Health page of the Self-Hosted Dashboard">
+  ![Self-Hosted Dashboard Health page showing no issues, a connected Postgres source database, replication activity, and an active Sync Config](/images/maintenance-ops/self-hosting/self-hosted-dashboard-health.png)
+</Frame>
+
+<Note>
+  The dashboard shows the instance's current state. To track metrics over time and set up alerts, scrape the Service's metrics endpoint with your own monitoring tools, as described in [Monitoring](/maintenance-ops/self-hosting/monitoring).
+</Note>
+
+## Requirements
+
+- **PowerSync Service v1.27.1 or later.**
+- **Network access to the Service API.** The dashboard container must be able to reach the Service API. The Service can run on the same machine as the dashboard or on another machine.
+- **An API token.** Give the dashboard its own entry in the Service's [`api.tokens`](/configuration/powersync-service/self-hosted-instances#api), so you can rotate it without affecting CLI or CI tokens.
+
+## Access Control
+
+<Warning>
+  The dashboard has no sign-in. Anyone who can reach it can start a reprocess. If your Sync Config is [API-managed](#sync-config-management), they can also deploy Sync Config. For local access, keep the loopback binding (`127.0.0.1`) in the examples. For remote access, use a private network, a VPN, or an authenticating gateway such as [oauth2-proxy](https://oauth2-proxy.github.io/oauth2-proxy/). If you use a gateway, configure it to authenticate requests to `/api` as well, and to forward requests with their original headers. The dashboard checks the `Origin`, `Host`, and `Sec-Fetch-Site` headers and rejects Deploy and Reprocess requests that it can't confirm came from its own page.
+</Warning>
+
+[Sync Test](/tools/sync-test#sync-test-in-the-self-hosted-dashboard) works only when you open the dashboard over HTTPS or at a `localhost` or `127.0.0.1` address. For remote access to Sync Test, serve the dashboard over HTTPS, for example by terminating TLS at your gateway.
+
+## Run the Dashboard
+
+<Tabs>
+  <Tab title="CLI">
+    If you run the Service with the [PowerSync CLI](/tools/cli)'s Docker stack (`powersync docker configure`), the CLI adds the dashboard to the stack and creates its API token. Requires PowerSync CLI 0.10.7 or later.
+
+    <Steps>
+      <Step title="Add the Dashboard to Your Stack">
+        ```bash
+        powersync docker configure --dashboard
+        ```
+
+        This works for a new stack and for a stack you configured earlier.
+
+        The CLI generates an API token for the dashboard and saves it as `PS_DASHBOARD_TOKEN` in `docker/.env`. It also adds a reference to the token under `api.tokens` in `service.yaml`. If you run the command again, the CLI keeps the existing token. Keep `docker/.env` out of version control.
+      </Step>
+      <Step title="Start the Stack">
+        ```bash
+        powersync docker start
+        ```
+
+        The dashboard now starts and stops with the stack.
+      </Step>
+      <Step title="Open the Dashboard">
+        Go to `http://localhost:8090`.
+      </Step>
+    </Steps>
+
+    To change the dashboard's port or the Service URLs it uses, set these variables in `docker/.env` and run `powersync docker start` again. If you leave a URL variable empty, the dashboard uses its default.
+
+    | Variable | Default | Description |
+    | --- | --- | --- |
+    | `PS_DASHBOARD_PORT` | `8090` | Host port for the dashboard. The stack binds it to `127.0.0.1`, so only your machine can reach the dashboard. |
+    | `PS_DASHBOARD_API_URL` | `http://powersync:8080` | Sets [`POWERSYNC_API_URL`](#configuration), the Service URL that the dashboard container uses to reach the Service's Admin API. |
+    | `PS_DASHBOARD_INSTANCE_URL` | `http://localhost:8080` | Sets [`POWERSYNC_INSTANCE_URL`](#configuration), the Service URL that your apps connect to. Sync Test connects to it from your browser. |
+
+    Both URL defaults use the port in `PS_PORT` if you set it.
+  </Tab>
+  <Tab title="Manual">
+    Use these steps if you run the Service with your own Docker Compose file or with `docker run`. On other platforms, such as Kubernetes, run the `powersync/powersync-dashboard` image with the variables in [Configuration](#configuration), and expose the container's port 8080.
+
+    <Steps>
+      <Step title="Create a Token">
+        The Service and the dashboard use the same token.
+
+        <Tabs>
+          <Tab title="Docker Compose">
+            Generate a token and save it as `PS_DASHBOARD_TOKEN` in the `.env` file next to `docker-compose.yaml`.
+
+            If `.env` already has a `PS_DASHBOARD_TOKEN` entry, use that value. Otherwise, run this command from the directory with `docker-compose.yaml`.
+
+            ```bash
+            token=$(openssl rand -hex 32) && printf '\nPS_DASHBOARD_TOKEN=%s\n' "$token" >> .env
+            ```
+          </Tab>
+          <Tab title="docker run">
+            Generate a token and save it in `powersync_api_token`. Keep this file out of version control.
+
+            ```bash
+            openssl rand -hex 32 > powersync_api_token
+            ```
+          </Tab>
+        </Tabs>
+      </Step>
+      <Step title="Add the Token to the Service">
+        In `service.yaml`, add a reference to the dashboard token under `api.tokens`. Keep any existing entries.
+
+        ```yaml service.yaml
+        api:
+          tokens:
+            - !env PS_DASHBOARD_TOKEN
+        ```
+
+        The Service reads the token value from the `PS_DASHBOARD_TOKEN` environment variable when it starts.
+      </Step>
+      <Step title="Start the Dashboard">
+        The examples assume that the dashboard runs on the same Docker network as a Service container named `powersync`, and that your apps connect to the Service at `http://localhost:8080`. If your setup differs, change `POWERSYNC_API_URL` and `POWERSYNC_INSTANCE_URL` as described in [Configuration](#configuration).
+
+        <Tabs>
+          <Tab title="Docker Compose">
+            Add the environment entry to your existing `powersync` service and add `dashboard` under `services`. Compose passes the same token to both containers.
+
+            <SelfHostedDashboardCompose />
+
+            Run this command to apply the Service configuration and start the dashboard:
+
+            ```bash
+            docker compose up -d powersync dashboard
+            ```
+          </Tab>
+          <Tab title="docker run">
+            Recreate your Service container with your existing command, and add `-e PS_DASHBOARD_TOKEN="$(cat powersync_api_token)"` before the image name. Then start the dashboard:
+
+            ```bash
+            docker run -d --name powersync-dashboard \
+              --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges \
+              --network powersync-network \
+              -p 127.0.0.1:8090:8080 \
+              -e POWERSYNC_API_URL=http://powersync:8080 \
+              -e POWERSYNC_INSTANCE_URL=http://localhost:8080 \
+              -e POWERSYNC_API_TOKEN_FILE=/run/secrets/powersync_api_token \
+              -v "$PWD/powersync_api_token:/run/secrets/powersync_api_token:ro" \
+              powersync/powersync-dashboard:latest
+            ```
+
+            Set `--network` to the Docker network of your Service container, such as `powersync-network` if you followed the [Setup Guide](/intro/setup-guide).
+          </Tab>
+        </Tabs>
+      </Step>
+      <Step title="Open the Dashboard">
+        Go to `http://localhost:8090`. The dashboard starts even if the Service is not available yet, and it connects when the Service responds.
+      </Step>
+    </Steps>
+  </Tab>
+</Tabs>
+
+## Configuration
+
+The dashboard reads its configuration from environment variables. It needs two URLs for your Service, because the dashboard container and your browser reach the Service from different places:
+
+- `POWERSYNC_API_URL` is where the dashboard container reaches the Service's Admin API. The container sends these requests itself, so `localhost` in this URL means the dashboard container, not your machine. For example, use the container name on a shared Docker network (`http://powersync:8080`), the Service's fully qualified name in Kubernetes (`http://powersync.<namespace>.svc.cluster.local:8080`), or the Service's domain if it runs on another machine (`https://powersync.<your-domain>`).
+- `POWERSYNC_INSTANCE_URL` is the URL your apps connect to, such as `http://localhost:8080` in local development. Read Setup and Write Setup include it in the code they generate, and Sync Test connects to it from your browser.
+
+If the Service runs on another machine, the dashboard sends its API token with every request. Use an `https` URL or a private network between the machines. If a private certificate authority signed the Service's certificate, mount its CA bundle and set `POWERSYNC_API_CA_FILE`.
+
+| Variable | Required | Description |
+| --- | --- | --- |
+| `POWERSYNC_API_URL` | Yes | URL of the Service's Admin API as the dashboard container reaches it. |
+| `POWERSYNC_INSTANCE_URL` | Yes | URL of the Service as your apps and your browser reach it. |
+| `POWERSYNC_API_TOKEN_FILE` | One of the token variables | Path to the file that contains the dashboard's API token. Use it to supply the token through a mounted secret. |
+| `POWERSYNC_API_TOKEN` | One of the token variables | The dashboard's API token. If you also set `POWERSYNC_API_TOKEN_FILE`, the dashboard uses the file. |
+| `POWERSYNC_API_CA_FILE` | No | CA bundle used to verify the certificate of an `https` Service URL. Defaults to the system bundle. |
+| `POWERSYNC_SKIP_SERVICE_VERSION_CHECK` | No | Set to `true` to run against a Service earlier than v1.27.1, such as a development build. This combination is not tested, and some features may not work. Defaults to `false`. |
+
+## Sync Config Management
+
+You manage your Sync Streams by editing a draft of your Sync Config on the dashboard's **Sync Streams** page. The dashboard saves the draft in your browser.
+
+The dashboard is connected to your Service, so its editor knows your source database schema. While you write queries, it autocompletes table and column names, and it warns you when a query references a table that your source database doesn't have. It also autocompletes Sync Config options and SQL functions, with a description of each. Before you apply a draft, select **Validate** to have the Service check it, and compare it side by side with the deployed version.
+
+How you apply a draft depends on how your Sync Config is managed:
+
+- **Deployed through the API (API-managed):** The Service doesn't load your Sync Config from a file or an environment variable, so it accepts deployments through its API. Select **Deploy** to validate and deploy the draft. You can do this for the first deployment and for updates.
+- **Loaded from a file or environment variable (config-managed):** The Service loads your Sync Config from a file or an environment variable (see [`sync_config`](/configuration/powersync-service/self-hosted-instances#sync_config)), so it rejects deployments through its API. Copy or download the draft YAML, update your Sync Config where the Service loads it from, and restart the Service. Once the Service runs the new version, the dashboard clears the draft.
+
+For all the ways to update Sync Config, see [Update Sync Streams (Sync Config)](/maintenance-ops/self-hosting/update-sync-streams).
+
+## Troubleshooting
+
+- **The container exits at startup:** To see which setting caused the error, run `docker logs powersync-dashboard` for `docker run` or `docker compose logs dashboard` for Docker Compose. For the CLI's Docker stack, run the Docker Compose command in `powersync/docker`.
+- **"Can't Reach the PowerSync Service":** The dashboard container can't connect to `POWERSYNC_API_URL`. Check that the container can reach this URL, as described in [Configuration](#configuration). A `localhost` URL points to the dashboard container itself. If the Service runs in a container, check that the dashboard is on the Service's Docker network.
+
+## Image Versions
+
+The image is published to Docker Hub as [`powersync/powersync-dashboard`](https://hub.docker.com/r/powersync/powersync-dashboard) for `linux/amd64` and `linux/arm64`, tagged as:
+
+- `latest`, the newest release.
+- `X.Y.Z`, such as `0.1.0`, is a fixed release.
+- `X.Y`, such as `0.1`, moves to the newest patch release of that minor version.
+
+A dashboard release that raises the minimum Service version is always a new minor version. If you pin `X.Y`, patch updates don't require a newer Service.
+
+To see what changed in each release and which Service version it requires, see the [release notes on GitHub](https://github.com/powersync-ja/powersync-dashboard-self-hosted/releases).

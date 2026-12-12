@@ -141,7 +141,7 @@ flowchart LR
 |  | Before | After |
 | --- | --- | --- |
 | Reads | REST calls | Watched local SQLite queries. The UI updates live. |
-| Writes | `POST` that fails offline | Write to SQLite. The client SDK adds the write to the [upload queue](/architecture/client-architecture#writing-data-via-sqlite-database-and-upload-queue) and calls your connector's `uploadData()` (Step 5) to post it. Network errors and 5xx responses are retried. |
+| Writes | `POST` that fails offline | Write to SQLite. The client SDK adds the write to the [upload queue](/architecture/client-architecture#writing-data-via-sqlite-database-and-upload-queue) and calls your connector's `uploadData()` ([Step 5](#step-5-move-writes-to-the-upload-queue)) to post it. Network errors and 5xx responses are retried. |
 | Back-office changes | Seen after a refresh | Appear on the device without a refresh. |
 | IDs | Server `UUID()` default | Generated on the device with `uuid()` (same `CHAR(36)` column). |
 | Backend API | REST endpoints | Read endpoints are no longer needed once every device runs the new app. `POST /api/sales` stays and accepts the sale ID that the device generated. |
@@ -193,7 +193,7 @@ These come from the guide. Treat them as requirements:
 - Tables the app writes use `CHAR(36)` UUID primary keys, not `BINARY(16)`. If they use `AUTO_INCREMENT`, follow Sequential ID Mapping: https://docs.powersync.com/client-sdks/advanced/sequential-id-mapping.md
 - Generate IDs with `uuid()` inside the SQLite `INSERT` (a parent's ID from `SELECT uuid()` in the same transaction). `uploadData()` forwards the entry's `id`.
 - `DATETIME(3)` columns hold UTC. Device timestamps come from `strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`.
-- Keep MySQL's `DECIMAL` columns (no schema change). `DECIMAL` syncs as a REAL, so declare it `real`. `uploadData()` sends the `opData` string, and the backend API parses it as `BigDecimal`. No `Double` on the upload path.
+- Keep MySQL's `DECIMAL` columns (no schema change). `DECIMAL` syncs as a `REAL`, so declare it `real`. `uploadData()` sends the `opData` string, and the backend API parses it as `BigDecimal`. No `Double` on the upload path.
 - Put the scope key (the column each stream filters on, such as `store_id`) on every synced table, so stream queries filter on it without a `JOIN`: https://docs.powersync.com/sync/advanced/reducing-bucket-count.md#denormalizing-the-scope-key
 - Sync each device's own writes back to it. Otherwise, uploaded rows disappear from the device at the next checkpoint.
 - Tokens carry `kid`, `aud`, `sub`, `iat`, and `exp` (at most 24 hours apart), plus every claim the streams filter on.
@@ -220,7 +220,7 @@ When you finish, help me run these checks:
 
 ## Step 1: Prepare MySQL for Binlog Replication
 
-Devices need changes from every writer to MySQL, not only the backend API. The PowerSync Service reads them from the [binary log](https://dev.mysql.com/doc/refman/8.4/en/binary-log.html) the way a replica does, and streams them to devices as [deltas](/resources/architecture-guides/offline-first-architecture#delta-sync-incremental-pull).
+Devices need changes from every writer to MySQL, not only the backend API. The PowerSync Service reads them from the [binary log](https://dev.mysql.com/doc/refman/8.4/en/binary-log.html) and streams them to devices as [deltas](/resources/architecture-guides/offline-first-architecture#delta-sync-incremental-pull).
 
 This step needs someone who can change MySQL's server options, restart it, and grant privileges. For the binlog and GTID options, the replication user, and managed MySQL such as Aurora, follow [MySQL Setup](/configuration/source-db/setup#mysql).
 
@@ -256,7 +256,7 @@ The companion repo turns on GTID in `docker-compose.yml` and creates the replica
 
 ## Step 2: Run the PowerSync Service
 
-Devices get their data from the PowerSync Service, which holds each device's sync data and streams changes to it. This guide [self-hosts](/intro/self-hosting) the Service (`journeyapps/powersync-service:1.29.1`) with Docker Compose. See the repo's [`docker-compose.yml`](https://github.com/powersync-community/powersync-pos-mysql-kotlin-demo/blob/powersync-android/docker-compose.yml).
+Devices get their data from the PowerSync Service, which holds each device's sync data and streams changes to it. This guide [self-hosts](/intro/self-hosting) the Service with Docker Compose. See the repo's [`docker-compose.yml`](https://github.com/powersync-community/powersync-pos-mysql-kotlin-demo/blob/powersync-android/docker-compose.yml).
 
 A self-hosted Service also needs a database for [bucket storage](/configuration/powersync-service/self-hosted-instances): MongoDB or Postgres. This guide uses MongoDB. If you don't want to run MongoDB or Postgres, use [PowerSync Cloud](/configuration/powersync-service/cloud-instances), which hosts bucket storage for you.
 
@@ -319,7 +319,7 @@ After you change this file, restart the PowerSync Service container. The Service
 
 ## Step 4: Swap the App's Reads to Local SQLite
 
-The screens have to show the catalog and recent sales with no network, so they read the [local database](/resources/architecture-guides/offline-first-architecture#local-first-database) instead of calling the backend API.
+The screens have to show the catalog and recent sales with no network, so they read the [local database](/resources/architecture-guides/offline-first-architecture#local-database) instead of calling the backend API.
 
 Add `implementation("com.powersync:core:1.16.1")` to the app module's dependencies. The SDK needs `compileSdk = 37`, which can require a newer Android Gradle Plugin. The [Kotlin SDK](/client-sdks/reference/kotlin) reference adds the dependency to `commonMain` instead, which applies only to Kotlin Multiplatform projects.
 
@@ -346,7 +346,7 @@ val AppSchema = Schema(
 )
 ```
 
-- **`DECIMAL` columns**: `DECIMAL(10,2)` syncs as a REAL, so declare `Column.real("price")` and format it for display. A REAL holds about 15 significant digits, enough for `DECIMAL(10,2)` prices.
+- **`DECIMAL` columns**: `DECIMAL(10,2)` syncs as a `REAL`, so declare `Column.real("price")` and format it for display. A `REAL` holds about 15 significant digits, enough for `DECIMAL(10,2)` prices.
 - **Declare only what the app reads**: The schema leaves out `active` and `store_id`. The Sync Streams filter on them in the Service.
 
 ### On Startup: Open the Database and Connect
@@ -624,7 +624,7 @@ The usual Android alternative uses [Room](https://developer.android.com/training
 | Per-store data | A "changes since" endpoint and a cursor per store | A Sync Stream filtered by a token claim |
 | Idempotent write endpoint | You write it | You still write it (Step 5) |
 
-For the patterns behind each row, see [Demystifying Offline-First Architecture Jargon](/resources/architecture-guides/offline-first-architecture).
+For the patterns behind each of the above, see [Demystifying Offline-First Architecture Jargon](/resources/architecture-guides/offline-first-architecture).
 
 ## Next Steps
 

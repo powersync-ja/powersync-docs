@@ -17,20 +17,16 @@ keywords:
 ---
 
 <Tip>
-  To have a coding agent migrate your app, copy the [prompt for your coding agent](#prompt-for-your-coding-agent). It points the agent at this guide and the companion repo.
+  To have a coding agent migrate your app, skip to the [Prompt for Your Coding Agent](#prompt-for-your-coding-agent) section below.
 </Tip>
 
 Field and delivery apps must continue to operate even when the device is offline.
 
-This guide takes an online-only app built with .NET MAUI, ASP.NET Core, and SQL Server, and makes it work offline by using a local-first architecture. The SQL Server database and the backend API are largely unchanged. The app gets a local SQLite database, and it reads from and writes to only that database. There is one code path, whether the device is online or offline. PowerSync syncs the local database with SQL Server.
+This guide takes an online-only delivery app built with .NET MAUI, ASP.NET Core, and SQL Server, and makes it work offline. The SQL Server database and the backend API are largely unchanged. The app gets a local SQLite database, and it reads from and writes to only that database. There is one code path, whether the device is online or offline. PowerSync syncs the local database with SQL Server.
 
 The example is a delivery-driver app (also referred to as a Courier app in non-US markets). Drivers see today's stops and record each one as delivered or failed. Dispatch is a back-office system that writes straight to SQL Server, and it adds and cancels stops.
 
 The [companion repo](https://github.com/powersync-community/powersync-delivery-sql-server-maui) has both versions: the original REST app on the `main` branch, and the updated architecture using PowerSync on the `powersync-existing-api` branch.
-
-<Note>
-  The [SQL Server source](/configuration/source-db/setup#sql-server) is in [Beta](/resources/feature-status).
-</Note>
 
 ## The Starting Point: An Online-Only REST App
 
@@ -145,7 +141,7 @@ async Task RecordAsync(string outcome)
 }
 ```
 
-## Migrating to Local-First
+## Migrating to Offline-First with PowerSync
 
 In the new architecture, the app reads and writes its local SQLite database. The PowerSync Service streams changes from SQL Server to the device, and the client SDK uploads local writes through the existing backend API.
 
@@ -220,7 +216,7 @@ These come from the guide. Treat them as requirements:
 - Generate IDs on the device, in upper case, because SQL Server's `UNIQUEIDENTIFIER` syncs back in upper case. A lower-case local ID syncs back as a second row.
 - Store timestamps in the format that the PowerSync Service sends `DATETIME2` in, so local and synced rows sort the same way.
 - Change each write endpoint to accept the device's ID and return 200 for a repeat of a write it already applied, before it checks business rules. Retries resend writes.
-- In `UploadData()`, classify every response. Drop a 400, 404, or 409 and tell the user, refresh the token on a 401, and let everything else propagate so the SDK retries. Never call `Complete()` after an error you swallowed.
+- In `UploadData()`, classify every response. On a 400, 404, or 409, the write is rejected: remove it from the queue, and tell the user. Keep each rejected write (a local table, or a dead-letter table on the server) so none is lost silently. Refresh the token on a 401, and let everything else propagate so the SDK retries. Never call `Complete()` after a retryable error you swallowed.
 - Keep business rules in the backend API. Don't move them to the client.
 
 ## Verify
@@ -238,18 +234,7 @@ When you finish, help me run these checks:
 
 The [PowerSync Service](/architecture/powersync-service) reads changes from SQL Server through [Change Data Capture (CDC)](https://learn.microsoft.com/en-us/sql/relational-databases/track-changes/about-change-data-capture-sql-server). Your tables are unchanged: CDC adds change tables next to them. A SQL Server Agent job fills those tables from the transaction log. The PowerSync Service polls the change tables and turns each change into sync data.
 
-This step usually needs a DBA. Check the requirements below, then run the setup script.
-
-### SQL Server Compatibility Checklist
-
-- **Edition**: Use SQL Server 2019 or later (Standard, Enterprise, Developer, or Evaluation), Azure SQL Database, or Azure SQL Managed Instance. Azure SQL Database needs a vCore tier, or S3 and up on DTU. Express and Web editions don't have CDC, so the PowerSync Service can't replicate from them.
-- **Permissions**: Enabling CDC on the database needs `sysadmin` (`db_owner` on Azure SQL). You do this once. The PowerSync Service then connects as a read-only user.
-- **SQL Server Agent must be running**: If the Agent is stopped, enabling CDC still succeeds, but the change tables stay empty and the PowerSync Service never sees an update. In the official Docker image, the Agent is off by default, so set `MSSQL_AGENT_ENABLED=true`. This item doesn't apply to Azure SQL Database, which manages the CDC jobs itself.
-- **Transaction log**: CDC reads the log, so SQL Server can't free log space until the capture job has processed it. Monitor log growth and the retention of the CDC cleanup job.
-- **Delayed durability must be off**: SQL Server refuses to enable CDC on a database with delayed durability set. It also refuses to turn delayed durability on (`FORCED` or `ALLOWED`) while CDC is enabled. Run `SELECT delayed_durability_desc FROM sys.databases` and make sure that it returns `DISABLED`.
-- **Sync tables, not views**: CDC captures only tables. If you name a view in your Sync Streams, the PowerSync Service stops replicating and logs the PowerSync error [`PSYNC_S1602`](/debugging/error-codes#psync_s16xx-mssql-replication-issues). The solution is to sync the underlying tables and do the join on the client.
-- **Don't sync computed columns**: The initial copy reads the real value, but CDC records computed columns (persisted or not) as `NULL`, so every later insert or update syncs `NULL`. Leave them out of your Sync Stream queries and compute the value on the client, or write it to a normal column.
-- **Prefer a single-column primary key**: The PowerSync Service copies tables keyed on one column in resumable batches. It copies other tables (composite keys or no key) in one pass, and starts again from zero if it restarts mid-copy.
+This step usually needs a DBA. Before you run the setup script, check the requirements in [SQL Server Setup](/configuration/source-db/setup#sql-server): the supported editions, the permissions to enable CDC, SQL Server Agent, delayed durability, and the limitations on views, computed columns, and primary keys.
 
 ### The Setup Script
 
@@ -294,7 +279,7 @@ The companion repo does all of this in one idempotent script, [`db/powersync.sql
       CREATE LOGIN powersync_user WITH PASSWORD = N'$(POWERSYNC_DB_PASSWORD)', CHECK_POLICY = ON;
     ELSE
       ALTER LOGIN powersync_user WITH PASSWORD = N'$(POWERSYNC_DB_PASSWORD)';
-    GRANT VIEW SERVER PERFORMANCE STATE TO powersync_user;  -- SQL Server only, not Azure SQL
+    GRANT VIEW SERVER PERFORMANCE STATE TO powersync_user;  -- SQL Server 2022+, not Azure SQL. On SQL Server 2019, grant VIEW SERVER STATE instead.
     GO
     
     USE DeliveryApp;
@@ -305,7 +290,7 @@ The companion repo does all of this in one idempotent script, [`db/powersync.sql
     IF IS_ROLEMEMBER(N'cdc_reader', N'powersync_user') = 0
       ALTER ROLE cdc_reader ADD MEMBER powersync_user;
     GRANT SELECT ON SCHEMA::cdc TO powersync_user;
-    GRANT VIEW DATABASE PERFORMANCE STATE TO powersync_user;
+    GRANT VIEW DATABASE PERFORMANCE STATE TO powersync_user;  -- SQL Server 2022+ and Azure SQL. Not needed on SQL Server 2019.
     GO
     ```
 
@@ -375,11 +360,7 @@ client_auth:
   audience: ["delivery-api"]
 ```
 
-`PS_DATA_SOURCE_URI` has the form `mssql://powersync_user:<password>@sqlserver:1433/DeliveryApp`.
-
-<Note>
-  If your password isn't URL-safe, you must URL-encode it.
-</Note>
+`PS_DATA_SOURCE_URI` has the form `mssql://powersync_user:<password>@sqlserver:1433/DeliveryApp`. If the password contains `@`, `:` or `/`, set it in the separate `password` field, not in `uri`.
 
 Devices authenticate to the PowerSync Service with a JWT. If your backend API already issues JWTs signed with an asymmetric key and publishes a JWKS (as Entra ID, Auth0, and most identity providers do), point `client_auth.jwks_uri` at it and set the audience that your tokens carry. See [Custom Authentication](/configuration/auth/custom) for other token setups.
 
@@ -632,7 +613,8 @@ async Task UploadDeliveryAsync(IPowerSyncDatabase database, CrudEntry op)
     }
     catch (ApiException ex) when (ex.StatusCode is HttpStatusCode.BadRequest or HttpStatusCode.NotFound or HttpStatusCode.Conflict)
     {
-        // The backend API will never accept this one. Drop it so later writes aren't blocked, and tell the driver.
+        // The backend API will never accept this write. Tell the driver. Complete() then removes it from the queue, so later writes don't wait behind it.
+        // Production: keep rejected writes (a local table, or a dead-letter table on the server) so none is lost silently.
         var stop = await database.GetOptional<Stop>("SELECT * FROM stops WHERE id = ?", [stopId]);
         LastRejection = new Rejection(stop?.Sequence, outcome, ex.Message);
         RejectionChanged?.Invoke(this, EventArgs.Empty);
@@ -651,7 +633,7 @@ static string? Text(CrudEntry op, string column) => op.OpData?.GetValueOrDefault
 `UploadData()` handles each response as the [existing API guide](/handling-writes/write-path/existing-api) describes:
 
 - **2xx**: applied.
-- **400, 404, and 409**: dropped and shown to the driver.
+- **400, 404, and 409**: rejected, removed from the queue, and shown to the driver.
 - **401**: refresh the token and retry.
 - **Everything else**: retried.
 
@@ -763,7 +745,7 @@ SQL Server schema changes need a few manual steps. For example, to add a `signed
 1. Run `ALTER TABLE`. Replication continues without the new column, and the PowerSync Service logs `Schema drift detected … Deploy a new sync config`.
 2. Create a new capture instance with a new name. A table can have at most 2 capture instances.
 3. Redeploy the [Sync Config](/sync/streams/overview). A restart alone does nothing, but a comment-only change counts as a redeploy. The redeploy starts a new replication stream with a full new snapshot. Clients keep syncing from the old stream until the new one is ready.
-4. Disable the old capture instance.
+4. After the new deployment becomes active, disable the old capture instance.
 5. On the client, add a property to the schema class. The client schema has no migrations.
 
 See [SQL Server Specifics](/maintenance-ops/implementing-schema-changes#sql-server-specifics) for the full workflow.

@@ -1,0 +1,647 @@
+---
+title: "Migrating a MySQL and Kotlin Android Point of Sale App to Offline-First"
+description: "Make an online-only Android POS app work offline with PowerSync, while you keep MySQL and your existing Spring Boot API."
+sidebarTitle: "MySQL and Kotlin (Android)"
+keywords:
+  - "mysql"
+  - "binlog"
+  - "gtid"
+  - "kotlin"
+  - "android"
+  - "jetpack compose"
+  - "spring boot"
+  - "point of sale"
+  - "pos"
+  - "retail"
+  - "offline"
+  - "offline mode"
+  - "room"
+  - "workmanager"
+  - "outbox"
+---
+
+<Tip>
+  To have a coding agent migrate your app, skip to the [Prompt for Your Coding Agent](#prompt-for-your-coding-agent) section below.
+</Tip>
+
+A point-of-sale (POS) device must keep ringing up sales when the store's internet connection drops.
+
+This guide takes an online-only Android POS app and makes it work offline. The app uses Kotlin and Jetpack Compose, and its backend is a Spring Boot API in Kotlin on MySQL. In the example, the MySQL tables stay the same, and one backend API endpoint changes. The app gets a local SQLite database, and it reads from and writes to only that database. There is one code path, whether the device is online or offline. PowerSync syncs the local database with MySQL.
+
+The example is a simplified POS app for a coffee counter. Each device in the store (`terminal_id` in the schema) rings up sales from the catalog and refunds earlier sales. The back office writes prices and products directly to MySQL, as an ERP or a merchandising tool would.
+
+The [companion repo](https://github.com/powersync-community/powersync-pos-mysql-kotlin-demo) has both versions: the original REST app on the `main` branch, and the PowerSync version on the `powersync-android` branch. To run the app on an emulator, see the repo's [README](https://github.com/powersync-community/powersync-pos-mysql-kotlin-demo#readme).
+
+## The Starting Point: An Online-Only REST App
+
+The app calls the backend API for everything.
+
+```mermaid
+flowchart LR
+  App["Android app<br/>(Kotlin, Compose)"] -->|Ktor| API["Backend API<br/>(Spring Boot, Kotlin)"]
+  API --> DB[("MySQL")]
+  BackOffice["Back office"] --> DB
+```
+
+There are three tables, all keyed by `CHAR(36)` UUIDs with a server default of `(UUID())`:
+
+```sql db/init.sql
+CREATE TABLE products (
+  id     CHAR(36)      NOT NULL PRIMARY KEY DEFAULT (UUID()),
+  sku    VARCHAR(32)   NOT NULL UNIQUE,
+  name   VARCHAR(200)  NOT NULL,
+  price  DECIMAL(10,2) NOT NULL,
+  active BOOLEAN       NOT NULL DEFAULT TRUE
+);
+
+-- A sale or a refund. A refund points at the sale it refunds and has no lines.
+CREATE TABLE sales (
+  id               CHAR(36)      NOT NULL PRIMARY KEY DEFAULT (UUID()),
+  store_id         CHAR(36)      NOT NULL,
+  terminal_id      VARCHAR(64)   NOT NULL,
+  sold_at          DATETIME(3)   NOT NULL,
+  total            DECIMAL(10,2) NOT NULL,
+  kind             ENUM('sale', 'refund') NOT NULL DEFAULT 'sale',
+  original_sale_id CHAR(36)      NULL,
+  INDEX ix_sales_store_sold (store_id, sold_at),
+  INDEX ix_sales_original (original_sale_id)
+);
+
+-- store_id is repeated here so reports by store don't need a join.
+CREATE TABLE sale_lines (
+  id         CHAR(36)      NOT NULL PRIMARY KEY DEFAULT (UUID()),
+  sale_id    CHAR(36)      NOT NULL,
+  store_id   CHAR(36)      NOT NULL,
+  product_id CHAR(36)      NOT NULL,
+  qty        INT           NOT NULL,
+  unit_price DECIMAL(10,2) NOT NULL, -- the price at the time of the sale
+  INDEX ix_sale_lines_sale (sale_id)
+);
+```
+
+If your tables use `AUTO_INCREMENT` keys, see [Sequential ID Mapping](/client-sdks/advanced/sequential-id-mapping). The device writes a UUID column, and the backend API maps it to the integer key.
+
+The backend API signs RS256 tokens with `sub` set to the terminal ID and a `store_id` claim, and publishes its public key at `/.well-known/jwks.json`.
+
+`POST /api/sales` records a sale or a refund. It enforces the app's one business rule: a second refund of the same sale gets a 409, "This sale was already refunded." Ordinary sales are always accepted.
+
+### Failure Modes
+
+The REST-based app fails in four ways:
+
+- If a sale fails to send, it stays in the cart, in the app's memory. A crash or power loss before the cashier taps **Charge** again loses it, because the app has no queue.
+- If the cashier rings up a sale while the store is offline, the app shows an error and the sale isn't recorded.
+- If the app starts while offline, the catalog is empty, so the cashier can't ring anything up.
+- If the back office changes a price or deactivates a product in MySQL, the device keeps the old catalog until the cashier taps **Refresh**, so sales ring up at the old price.
+
+### Baseline Code
+
+`charge()` calls the backend API. On a 4xx, such as the 409, the app shows the backend API's message. Any other failure keeps the cart, so the cashier can tap **Charge** again. Nothing is queued or retried:
+
+```kotlin Register.kt
+fun charge() = run {
+    // ...build the lines from the cart.
+    api.postSale(SaleRequest("sale", total(cart), lines = lines))
+    cart.clear()
+    load()
+}
+
+private fun run(action: suspend () -> Unit) {
+    scope.launch {
+        try {
+            action()
+        } catch (e: ClientRequestException) {
+            // The backend API rejected the request. Show its message, then reload.
+            message = e.response.body<ApiError>().error
+            runCatching { load() }
+        } catch (e: Exception) {
+            message = "Couldn't reach the server. Check your connection and try again."
+        }
+    }
+}
+```
+
+## Migrating to Offline-First with PowerSync
+
+The app reads and writes its local SQLite database. The [PowerSync Service](/architecture/powersync-service) streams changes from MySQL's binlog to the device, and the [client SDK](/client-sdks/reference/kotlin) uploads local writes through the existing backend API.
+
+For the full diff of the migration, including the backend API change, see the [comparison between `main` and `powersync-android`](https://github.com/powersync-community/powersync-pos-mysql-kotlin-demo/compare/main...powersync-android) in the companion repo.
+
+```mermaid
+flowchart LR
+  App["Android app<br/>(local SQLite)"] -->|"uploads writes"| API["Backend API<br/>(Spring Boot, Kotlin)"]
+  API --> DB[("MySQL")]
+  BackOffice["Back office"] --> DB
+  DB -->|binlog| PS["PowerSync<br/>Service"]
+  PS -->|"streams changes"| App
+```
+
+### What Changes and What Stays
+
+|  | Before | After |
+| --- | --- | --- |
+| Reads | REST calls | Watched local SQLite queries. The UI updates live. |
+| Writes | `POST` that fails offline | Write to SQLite. The client SDK adds the write to the [upload queue](/architecture/client-architecture#writing-data-via-sqlite-database-and-upload-queue) and calls your connector's `uploadData()` ([Step 5](#step-5-move-writes-to-the-upload-queue)) to post it. Network errors and 5xx responses are retried. |
+| Back-office changes | Seen after a refresh | Appear on the device without a refresh. |
+| IDs | Server `UUID()` default | Generated on the device with `uuid()` (same `CHAR(36)` column). |
+| Backend API | REST endpoints | Read endpoints are no longer needed once every device runs the new app. `POST /api/sales` stays and accepts the sale ID that the device generated. |
+
+### Prompt for Your Coding Agent
+
+To have a coding agent do this migration, copy this prompt.
+
+```text Build with AI expandable icon=sparkles wrap
+You are migrating this project, an online-only Android point-of-sale (POS) app (Kotlin, Jetpack Compose) with a Spring Boot backend API and MySQL, to PowerSync, so that it works offline. The app will read and write a local SQLite database. PowerSync streams changes from the MySQL binlog to the device, and the app uploads local writes through the existing backend API.
+
+## Sources
+
+Read these before you explore this project:
+
+- The migration guide (follow its steps in order): https://docs.powersync.com/migration-guides/mysql-kotlin.md
+- The companion repo: https://github.com/powersync-community/powersync-pos-mysql-kotlin-demo. The `main` branch is the online-only app, and the `powersync-android` branch is the migrated app (it includes the backend API change from the `powersync-backend` branch). The full migration diff is https://github.com/powersync-community/powersync-pos-mysql-kotlin-demo/compare/main...powersync-android. Use the diff as the reference implementation, and map each change onto this project.
+
+PowerSync publishes agent skills for its SDKs, backend integration, and debugging. Install them before you explore, unless this project already has them (look for a `powersync` skill):
+
+- skills.sh (Cursor, Codex, Copilot, Windsurf, and others): `npx skills add powersync-ja/agent-skills`
+- Claude Code: `/plugin marketplace add powersync-ja/agent-skills`, then `/plugin install powersync-skills@powersync`
+- Gemini CLI: `gemini skills install https://github.com/powersync-ja/agent-skills.git --path skills/powersync`
+
+Where the skills and the guide differ on a MySQL or Kotlin detail, follow the guide and tell me what differed.
+
+## Explore, then interview me
+
+Explore this project first. Find:
+
+1. The tables the app reads and writes, and how their primary keys are generated (`AUTO_INCREMENT`, `BINARY(16)`, or `CHAR(36)`).
+2. The HTTP client, the DTOs, and every read and write call the app makes.
+3. The backend API's write endpoints, the business rules they enforce, and the status codes they return.
+4. How the app gets its auth token, and whether the backend API publishes a JWKS.
+
+Then ask me, in one batch, everything that you can't determine and that affects correctness. Repeat until nothing is assumed. Always ask:
+
+- Which data each device gets. This becomes the Sync Streams definition.
+- Whether I self-host the PowerSync Service or use PowerSync Cloud. On Cloud, MySQL needs a public route that allows PowerSync's IP addresses, because Private Endpoints don't currently support MySQL.
+- Where MySQL runs (self-managed, Aurora, or RDS) and which version.
+- Whether I can change MySQL's server options (GTID, binlog) and grant `REPLICATION` privileges, or whether a DBA runs that step.
+
+## Requirements
+
+These come from the guide. Treat them as requirements:
+
+- Use `com.powersync:core` version 1.16.1 or later, not the Room or SQLDelight integration. It needs `compileSdk = 37`.
+- Use MySQL 5.7 or later, and connect to the primary, never a replica. Turn GTID on, with binlog format `ROW` and row image `FULL`, set globally.
+- Tables the app writes use `CHAR(36)` UUID primary keys, not `BINARY(16)`. If they use `AUTO_INCREMENT`, follow Sequential ID Mapping: https://docs.powersync.com/client-sdks/advanced/sequential-id-mapping.md
+- Generate IDs with `uuid()` inside the SQLite `INSERT` (a parent's ID from `SELECT uuid()` in the same transaction). `uploadData()` forwards the entry's `id`.
+- `DATETIME(3)` columns hold UTC. Device timestamps come from `strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`.
+- Keep MySQL's `DECIMAL` columns (no schema change). `DECIMAL` syncs as a `REAL`, so declare it `real`. `uploadData()` sends the `opData` string, and the backend API parses it as `BigDecimal`. No `Double` on the upload path.
+- Put the scope key (the column each stream filters on, such as `store_id`) on every synced table, so stream queries filter on it without a `JOIN`: https://docs.powersync.com/sync/advanced/reducing-bucket-count.md#denormalizing-the-scope-key
+- Sync each device's own writes back to it. Otherwise, uploaded rows disappear from the device at the next checkpoint.
+- Tokens carry `kid`, `aud`, `sub`, `iat`, and `exp` (at most 24 hours apart), plus every claim the streams filter on.
+- Each write endpoint accepts the row `id` that the device generated, and returns 200 for a repeat before it checks business rules. A duplicate-key error on insert also returns 200.
+- In write endpoints, don't use `INSERT … ON DUPLICATE KEY UPDATE`, `INSERT IGNORE`, or JPA `save()`.
+- Bind timestamps as UTC `LocalDateTime`, not `Instant`.
+- Run write endpoints at `READ COMMITTED`, so a business rule that waits on a lock sees rows committed during the wait.
+- In `uploadData()`, handle every entry in the transaction, or fail. Never complete a transaction with an entry you didn't send.
+- In `uploadData()`, classify every response. Have the API client refresh the token on a 401 and retry once. On any other 4xx, the write is rejected: remove it from the queue, and tell the user. Keep each rejected write (a local table, or a dead-letter table on the server) so none is lost silently. Let everything else propagate so the client SDK retries. Never call `complete()` after a retryable error you swallowed.
+- Keep business rules in the backend API. Don't move them to the client.
+
+## Verify
+
+When you finish, help me run these checks:
+
+1. Start the app online. The data loads from the local database.
+2. Ring up a sale online. It reaches MySQL, and it syncs back as one row, not two.
+3. Change a price directly in MySQL. The app updates without a refresh.
+4. Cut the network, ring up a sale, and reconnect. The upload succeeds.
+5. Start the app with no network. The catalog still shows.
+6. Ring up a sale offline, force-stop the app, open it again, then reconnect. The sale uploads.
+7. Refund the same sale on two devices, one of them offline, then reconnect. The app shows the rejection, and the rejected write is kept.
+```
+
+## Step 1: Prepare MySQL for Binlog Replication
+
+Devices need changes from every writer to MySQL, not only the backend API. The PowerSync Service reads them from the [binary log](https://dev.mysql.com/doc/refman/8.4/en/binary-log.html) and streams them to devices as [deltas](/resources/architecture-guides/offline-first-architecture#delta-sync-incremental-pull).
+
+This step needs someone who can change MySQL's server options, restart it, and grant privileges. For the binlog and GTID options, the replication user, and managed MySQL such as Aurora, follow [MySQL Setup](/configuration/source-db/setup#mysql).
+
+### The Setup Script
+
+The companion repo turns on GTID in `docker-compose.yml` and creates the replication user in one script, [`db/powersync.sql`](https://github.com/powersync-community/powersync-pos-mysql-kotlin-demo/blob/powersync-android/db/powersync.sql), which runs after the app's own `init.sql`. Replace `pos` with your database name.
+
+<Steps>
+  <Step title="Turn On GTID and the Binlog">
+    ```yaml docker-compose.yml
+    mysql:
+      image: mysql:8.4
+      # ROW format and FULL row images are MySQL 8.x defaults.
+      command: --server-id=1 --log-bin=mysql-bin --gtid-mode=ON --enforce-gtid-consistency=ON
+    ```
+  </Step>
+  <Step title="Create a Replication User for the PowerSync Service">
+    ```sql
+    CREATE USER 'powersync'@'%' IDENTIFIED BY 'powersync'; -- local development password
+    GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO 'powersync'@'%';
+    GRANT SELECT ON pos.* TO 'powersync'@'%';
+    ```
+
+    Tables in other databases need their own `SELECT` grant. See [Database User Configuration](/configuration/source-db/setup#database-user-configuration).
+  </Step>
+  <Step title="Verify the Settings">
+    ```sql
+    SELECT @@gtid_mode, @@enforce_gtid_consistency, @@log_bin, @@binlog_format, @@binlog_row_image;
+    -- ON, ON, 1, ROW, FULL
+    ```
+  </Step>
+</Steps>
+
+## Step 2: Run the PowerSync Service
+
+Devices get their data from the PowerSync Service, which holds each device's sync data and streams changes to it. This guide [self-hosts](/intro/self-hosting) the Service with Docker Compose. See the repo's [`docker-compose.yml`](https://github.com/powersync-community/powersync-pos-mysql-kotlin-demo/blob/powersync-android/docker-compose.yml).
+
+A self-hosted Service also needs a database for [bucket storage](/configuration/powersync-service/self-hosted-instances): MongoDB or Postgres. This guide uses MongoDB. If you don't want to run MongoDB or Postgres, use [PowerSync Cloud](/configuration/powersync-service/cloud-instances), which hosts bucket storage for you.
+
+<Note>
+  PowerSync Cloud [Private Endpoints](/configuration/source-db/private-endpoints) don't currently support MySQL, so MySQL needs a public route that allows [PowerSync's IP addresses](/configuration/source-db/security-and-ip-filtering).
+</Note>
+
+### Configure the PowerSync Service
+
+```yaml service.yaml
+replication:
+  connections:
+    - type: mysql
+      uri: mysql://powersync:powersync@mysql:3306/pos # Local development credentials.
+
+storage:
+  type: mongodb
+  uri: mongodb://mongo:27017/powersync
+
+port: 8080
+
+sync_config:
+  path: sync-config.yaml
+
+client_auth:
+  jwks_uri: http://server:8081/.well-known/jwks.json
+  audience: ["pos-api"]
+```
+
+If the password contains `@`, `:` or `/`, set it in the separate `password` field, not in `uri`. Point `client_auth.jwks_uri` at the backend API's JWKS, and set the audience that your tokens carry. Tokens also need the `store_id` claim that Step 3 filters on. If your backend API doesn't issue JWTs yet, add a token endpoint and a JWKS as part of the migration. [Custom Authentication](/configuration/auth/custom) lists the required claims.
+
+## Step 3: Define the Data That Each Device Gets
+
+Each device needs the full active catalog to ring up sales, and [its own store's sales](/resources/architecture-guides/offline-first-architecture#partial-sync) to look up and refund them. Use [Sync Streams](/sync/streams/overview) to define which rows go to which device:
+
+```yaml sync-config.yaml
+config:
+  edition: 3
+
+streams:
+  catalog:
+    auto_subscribe: true
+    query: SELECT * FROM products WHERE active = true
+
+  # Production: Sync Streams can't filter on the current date, so this stream syncs every sale the store has made. Archive old sales on the server, or filter on a flag column.
+  store_sales:
+    auto_subscribe: true
+    queries:
+      - SELECT * FROM sales WHERE store_id = auth.parameter('store_id')
+      - SELECT * FROM sale_lines WHERE store_id = auth.parameter('store_id')
+```
+
+- `auth.parameter('store_id')` is the `store_id` claim from the token in Step 2. The Service applies the filter, so other stores' sales never reach the device.
+- `auto_subscribe: true`: both streams sync as soon as the app connects, with no subscribe call.
+- Deactivating a product (`active = false`, a soft delete) removes it from every device, because the row leaves the stream's scope. Devices need no [tombstone](/resources/architecture-guides/offline-first-architecture#tombstones-soft-deletes) handling.
+- `store_sales` includes the device's own sales. A stream that left them out would make an uploaded sale disappear from the device at the next [checkpoint](/architecture/consistency#how-it-works-checkpoints).
+- `sale_lines` carries `store_id`, so the stream filters it directly. Put the scope key (here, `store_id`) on every synced table, and add and backfill it where it's missing. See [Denormalizing the Scope Key](/sync/advanced/reducing-bucket-count#denormalizing-the-scope-key).
+
+After you change this file, restart the PowerSync Service container. The Service then reprocesses the data, which takes seconds here. For a large database, see [Update Sync Streams](/maintenance-ops/self-hosting/update-sync-rules).
+
+## Step 4: Swap the App's Reads to Local SQLite
+
+The screens have to show the catalog and recent sales with no network, so they read the [local database](/resources/architecture-guides/offline-first-architecture#local-database) instead of calling the backend API.
+
+Add `implementation("com.powersync:core:1.16.1")` to the app module's dependencies. The SDK needs `compileSdk = 37`, which can require a newer Android Gradle Plugin. The [Kotlin SDK](/client-sdks/reference/kotlin) reference adds the dependency to `commonMain` instead, which applies only to Kotlin Multiplatform projects.
+
+### Define the Schema
+
+PowerSync syncs MySQL rows into SQLite, so each MySQL column type maps to a SQLite type. See [MySQL Type Mapping](/sync/types#mysql-type-mapping).
+
+The [client-side schema](/architecture/client-architecture#client-side-schema-and-sqlite-database-structure) declares the local tables. PowerSync adds the `id` column, so you don't declare it:
+
+```kotlin Schema.kt
+val AppSchema = Schema(
+    Table("products", listOf(Column.text("sku"), Column.text("name"), Column.real("price"))),
+    Table(
+        "sales",
+        listOf(
+            Column.text("terminal_id"), Column.text("sold_at"), Column.real("total"), Column.text("kind"),
+            Column.text("original_sale_id"),
+        ),
+    ),
+    Table(
+        "sale_lines",
+        listOf(Column.text("sale_id"), Column.text("product_id"), Column.integer("qty"), Column.real("unit_price")),
+    ),
+)
+```
+
+- **`DECIMAL` columns**: `DECIMAL(10,2)` syncs as a `REAL`, so declare `Column.real("price")` and format it for display. A `REAL` holds about 15 significant digits, enough for `DECIMAL(10,2)` prices.
+- **Declare only what the app reads**: The schema leaves out `active` and `store_id`. The Sync Streams filter on them in the Service.
+
+### On Startup: Open the Database and Connect
+
+Open the database and call `connect()` when the app starts. The screens read local data, so they don't wait for the connection:
+
+```kotlin MainActivity.kt
+class PosApp : Application() {
+    override fun onCreate() {
+        super.onCreate()
+        // ...read this device's terminal ID and create the Api client.
+        val db = PowerSyncDatabase(factory = DatabaseDriverFactory(this), schema = AppSchema, dbFilename = "pos.db")
+        val connector = PosConnector(api)
+        val scope = MainScope()
+        scope.launch { db.connect(connector) } // Works offline too. The client SDK keeps retrying in the background.
+        // Production: on a fresh install with no network, the catalog is empty until the first sync.
+        // Wait for db.waitForFirstSync(), or show a syncing state until db.currentStatus.hasSynced is true.
+    }
+}
+```
+
+The connector's `fetchCredentials()` gets a token from the backend API's existing token endpoint:
+
+```kotlin PosConnector.kt
+class PosConnector(private val api: Api) : PowerSyncBackendConnector() {
+    // The latest rejected write. The screen collects it and shows it as a banner.
+    val rejection = MutableStateFlow<String?>(null)
+
+    // Called when the client SDK connects without a cached token, and when the token expires.
+    override suspend fun fetchCredentials() =
+        PowerSyncCredentials(endpoint = POWERSYNC_URL, token = api.fetchToken().token)
+
+    // uploadData: see Step 5
+}
+```
+
+### Replace the REST-Based Loads with Watch Queries
+
+The catalog now [watches](/client-sdks/watch-queries) a local query instead of calling the backend API. A price change shows, and a deactivated product disappears, without a refresh. The screen also works offline:
+
+```kotlin Register.kt
+val products = db.watch("SELECT id, sku, name, price FROM products ORDER BY name") {
+    Product(it.getString("id"), it.getString("sku"), it.getString("name"), it.getDouble("price"))
+}
+```
+
+The screen collects it with `collectAsState()`.
+
+### Code You No Longer Need
+
+- The `products()` and `sales()` `GET` calls in the API client.
+- The `@Serializable` read DTOs. Rows map directly from the cursor.
+- The `load()` and `refresh()` functions, and their error paths.
+- The **Refresh** button and the busy flag.
+
+### Code You Add
+
+- The connector, the schema, and the watched queries above.
+- A sync status line that shows whether the device is offline and whether writes are waiting to upload. See [Step 7](#step-7-test-offline-behavior).
+- In production, a diagnostics view of the sync status and upload queue length. See [SDK Diagnostics](/maintenance-ops/production-readiness-guide#sdk-diagnostics).
+
+## Step 5: Move Writes to the Upload Queue
+
+A sale must be saved even with no network, and it must reach MySQL [exactly once](/resources/architecture-guides/offline-first-architecture#exactly-once-delivery). PowerSync records every local write in its upload queue, in the same transaction as the write. The upload queue is the [outbox](/resources/architecture-guides/offline-first-architecture#outbox-pattern), so you don't need an outbox table in [Room](https://developer.android.com/training/data-storage/room).
+
+### Record a Sale Locally
+
+Ringing up a sale becomes one local transaction: insert the sale, then its line items. There is no network call, so there is no network error path. The screens update through their watched queries ([read-your-writes](/resources/architecture-guides/offline-first-architecture#optimistic-ui-read-your-writes)):
+
+```kotlin Register.kt
+fun charge() {
+    val items = cart.toList()
+    cart.clear() // Production: clear the cart only after the transaction commits, and tell the cashier if it fails.
+    scope.launch {
+        db.writeTransaction { tx ->
+            val saleId = tx.get("SELECT uuid() AS id") { it.getString("id") }
+            tx.execute(
+                "INSERT INTO sales (id, terminal_id, sold_at, total, kind) " +
+                    "VALUES (?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), ?, 'sale')",
+                listOf(saleId, terminalId, total(items)),
+            )
+            for ((p, qty) in items.groupingBy { it }.eachCount()) {
+                tx.execute(
+                    "INSERT INTO sale_lines (id, sale_id, product_id, qty, unit_price) VALUES (uuid(), ?, ?, ?, ?)",
+                    listOf(saleId, p.id, qty, p.price),
+                )
+            }
+        }
+    }
+}
+```
+
+The device generates every ID with PowerSync's `uuid()` function inside the transaction. The sale's ID comes from `SELECT uuid()`, because its lines need it. Each line gets `uuid()` in its `INSERT`. Because the ID exists before the upload, every retry targets the same row. See [Client ID](/sync/advanced/client-id) and [Idempotency Key](/resources/architecture-guides/offline-first-architecture#idempotency-key).
+
+The `strftime()` format matches how the Service sends `DATETIME(3)`, so local and synced rows sort the same way. The backend API takes `store_id` from the token, so the device doesn't write it.
+
+A refund is one `INSERT` into `sales`, with `uuid()` for its ID, `kind = 'refund'`, and `original_sale_id` set. A device can refund a sale that hasn't uploaded yet, because the device created that sale's ID. See [Make Sales Append-Only](/resources/architecture-guides/offline-first-pos#4-make-sales-append-only).
+
+### Upload Through the Existing API
+
+The client SDK calls the connector's `uploadData()` while the upload queue has writes. Each call posts one sale and its lines to the existing endpoint:
+
+```kotlin PosConnector.kt
+override suspend fun uploadData(database: PowerSyncDatabase) {
+    // Each transaction is one sale and its lines, sent as one request.
+    val tx = database.getNextCrudTransaction() ?: return
+    val sale = tx.crud.first { it.table == "sales" } // The app never updates or deletes sales, so this entry is the INSERT.
+    val lines = tx.crud.filter { it.table == "sale_lines" }
+    // Network errors, timeouts, and 5xx responses throw before complete(), so the transaction stays queued and the client SDK retries it.
+    try {
+        api.postSale(
+            SaleRequest(
+                id = sale.id, kind = sale["kind"]!!, soldAt = sale["sold_at"], total = sale["total"]!!,
+                originalSaleId = sale["original_sale_id"],
+                lines = lines.map { SaleLine(it.id, it["product_id"]!!, it["qty"]!!.toInt(), it["unit_price"]!!) },
+            ),
+        )
+    } catch (e: ClientRequestException) {
+        // The API client already retried with a new token. Throw, so the client SDK retries later.
+        if (e.response.status == HttpStatusCode.Unauthorized) throw e
+        // Any other 4xx: the backend API will never accept this write. Show it to the cashier, then fall through to complete().
+        // Production: keep rejected writes (a local table, or a dead-letter table on the server) so none is lost silently.
+        // Production: a 4xx without an ApiError body throws here and blocks the queue.
+        rejection.value = "${sale["kind"]!!.replaceFirstChar { it.uppercase() }} not saved. ${e.response.body<ApiError>().error}"
+    }
+    // Removes the transaction from the queue, including a rejected one, so later sales don't wait behind it.
+    // Production: this also removes any entry in the transaction that wasn't sent. Send or reject each one.
+    tx.complete(null)
+}
+
+private operator fun CrudEntry.get(column: String) = opData?.get(column) // opData values are strings
+```
+
+`uploadData()` sends the money columns as the strings in `opData`, and the backend API parses them as `BigDecimal`. Don't convert them to `Double` in `uploadData()`, because a `Double` can't hold every decimal value exactly.
+
+`uploadData()` handles each response as the [existing API guide](/handling-writes/write-path/existing-api) describes. On a 401, the API client (`Api.kt`) fetches a new token and tries once more before it throws.
+
+The client SDK runs the upload loop from `connect()` and retries uploads that throw, so you don't need a [WorkManager](https://developer.android.com/develop/background-work/background-tasks/persistent) job. Uploads continue while the Service is down, as long as the backend API responds. See [When `uploadData()` is Called](/configuration/app-backend/client-side-integration#when-uploaddata-is-called). For uploads while the app is in the background, see [Background Syncing](/client-sdks/advanced/background-syncing).
+
+### Change One Endpoint in the Backend API
+
+`POST /api/sales` now accepts the sale's `id` and `sold_at` from the device. Uploads are retried, so the same sale or refund can arrive twice. The endpoint returns 200 for a repeat before it checks the business rule. Otherwise, a retried refund would get a 409, because its own first upload already refunded the sale:
+
+```kotlin PosApi.kt
+@PostMapping("/api/sales")
+// READ COMMITTED: the refund count sees a refund that another request committed while this one waited for the lock.
+// At MySQL's default, REPEATABLE READ, the repeat check fixes the snapshot before the wait, so both refunds pass.
+@Transactional(isolation = Isolation.READ_COMMITTED)
+fun create(@RequestBody r: SaleRequest, @AuthenticationPrincipal jwt: Jwt): ResponseEntity<Any> {
+    val storeId = jwt.getClaimAsString("store_id")
+    // Production: validate the request (kind, lines, quantities, and a refund's total against the sale).
+    // A repeat of a sale that's already in MySQL gets 200 before any business rule runs.
+    // Production: if the existing sale belongs to another store or terminal, return 400 instead.
+    if (r.id != null && jdbc.sql("SELECT COUNT(*) FROM sales WHERE id = ?").param(r.id).query(Int::class.java).single() > 0) {
+        return ResponseEntity.ok(mapOf("id" to r.id))
+    }
+    val id = r.id ?: jdbc.sql("SELECT UUID()").query(String::class.java).single() // Older app versions send no ID.
+    if (r.kind == "refund") {
+        // FOR UPDATE locks the original sale, so two refunds of it queue here instead of both passing the check.
+        jdbc.sql("SELECT id FROM sales WHERE id = ? AND store_id = ? FOR UPDATE")
+            .params(listOf(r.originalSaleId, storeId)).query(String::class.java).optional()
+            .orElse(null) ?: return error(404, "Sale not found.")
+        // Another refund, not this one: a concurrent copy of this request may have committed during the lock wait.
+        val refunded = jdbc.sql("SELECT COUNT(*) FROM sales WHERE original_sale_id = ? AND id <> ?")
+            .params(listOf(r.originalSaleId, id)).query(Int::class.java).single() > 0
+        if (refunded) return error(409, "This sale was already refunded.")
+    }
+    // Bind a UTC LocalDateTime: Connector/J shifts a bound Instant by the JVM's time zone.
+    val soldAt = r.soldAt?.let { LocalDateTime.ofInstant(it, ZoneOffset.UTC) }
+    try {
+        jdbc.sql(
+            "INSERT INTO sales (id, store_id, terminal_id, sold_at, total, kind, original_sale_id) " +
+                "VALUES (?, ?, ?, COALESCE(?, UTC_TIMESTAMP(3)), ?, ?, ?)",
+        ).params(listOf(id, storeId, jwt.subject, soldAt, r.total, r.kind, r.originalSaleId)).update()
+    } catch (e: DuplicateKeyException) {
+        return ResponseEntity.ok(mapOf("id" to id)) // A concurrent copy of this request inserted first.
+    }
+    // ...insert the lines with the device's IDs: COALESCE(?, UUID()).
+    return ResponseEntity.status(201).body(mapOf("id" to id))
+}
+```
+
+- **Why check first**: `INSERT … ON DUPLICATE KEY UPDATE` can overwrite an existing row, and `INSERT IGNORE` turns foreign-key and truncation errors into warnings. Don't use JPA `save()` here either: with an assigned ID, it runs a merge, which overwrites the existing row.
+- **Concurrent retries**: Two copies of the same request can both miss the check. The second `INSERT` then fails with MySQL error 1062, Spring raises `DuplicateKeyException`, and the endpoint returns 200.
+
+### The Business Rule Stays in the Backend API
+
+The double-refund rule is one example. Any rule your backend API enforces follows the same pattern: 200 for a repeat first, then the rule, then a 4xx that the device shows.
+
+Many POS apps block refunds while offline, so allowing them is a choice. If your app allows them, the backend API must reject a second refund of the same sale, including one recorded offline. Suppose two devices in the store refund the same sale, and one of them is offline. The online refund is applied. When the offline device reconnects, its upload gets the 409, and a banner tells the cashier. At the next sync, the client SDK removes the local refund, and the sale shows the other device's refund. In production, record the rejected refund for a supervisor to review. See [Write Down Your Conflict Rules](/resources/architecture-guides/offline-first-pos#9-write-down-your-conflict-rules).
+
+<Columns cols={2}>
+  <Frame caption="Before: the second refund rejected while online.">
+    ![Baseline checkout screen with the error banner This sale was already refunded](/images/migration-guides/mysql-kotlin/before-refund-409.png)
+  </Frame>
+
+  <Frame caption="After: refunded offline, then rejected on upload.">
+    ![Checkout screen with the banner Refund not saved. This sale was already refunded](/images/migration-guides/mysql-kotlin/after-rejected-refund.png)
+  </Frame>
+</Columns>
+
+<Warning>
+  **Before you ship**: The companion repo is the minimum code to demonstrate the migration. It marks production hardening with `// Production:` comments. The three that matter most:
+
+  - **An ID reused by another device or store**: The repeat check matches the other row, so the endpoint returns 200 and the new write is lost. Check who owns the existing row, and return 400.
+  - **The device clock**: `sold_at` comes from the device. Check it against the backend API's clock.
+  - **Rejected writes**: `uploadData()` removes a rejected sale or refund from the queue, and the client SDK removes it from the device at the next sync. Only the banner remains, until the app restarts. Keep rejected writes in a local-only table, or have the backend API record them in a dead-letter table that syncs back.
+</Warning>
+
+## Step 6: Back-Office Price Changes Show Without a Refresh
+
+The back office still writes directly to MySQL. The binlog carries the change to the Service, which streams it to the device. In the companion repo, running locally, a price change or a sale on another device reaches the screen in under a second.
+
+If a device has sales in its upload queue, the client SDK applies downloaded changes after those sales upload, so you don't write merge code. Until then, the device shows the old price. See [Snapshot the Price at the Moment of Sale](/resources/architecture-guides/offline-first-pos#10-snapshot-the-price-at-the-moment-of-sale).
+
+<Columns cols={2}>
+  <Frame caption="A latte at $4.50.">
+    ![Checkout screen with Latte at \$4.50](/images/migration-guides/mysql-kotlin/after-price-before.png)
+  </Frame>
+
+  <Frame caption="Moments after the back office changes the price.">
+    ![Checkout screen with Latte at \$4.75](/images/migration-guides/mysql-kotlin/after-price-after.png)
+  </Frame>
+</Columns>
+
+## Step 7: Test Offline Behavior
+
+To test offline behavior, turn on airplane mode in the emulator: `adb shell cmd connectivity airplane-mode enable`. You can also stop the backend API and PowerSync Service containers: `docker compose stop server powersync`.
+
+The example app's [status line](/resources/architecture-guides/offline-first-pos#11-make-sync-status-visible-per-pos-device-and-per-store) reads `db.currentStatus.asFlow()` for the connection state. For writes waiting to upload, it watches the upload queue's table, `ps_crud`, with `SELECT EXISTS(SELECT 1 FROM ps_crud)`. "Changes pending." without "Offline." means uploads are failing, for example when the backend API is down.
+
+<Columns cols={2}>
+  <Frame caption="Before: ringing up a sale with no network shows an error.">
+    ![Baseline checkout screen with the error banner Couldn't reach the server](/images/migration-guides/mysql-kotlin/before-offline-charge.png)
+  </Frame>
+
+  <Frame caption="After: the sale is saved and queued for upload.">
+    ![Checkout screen with the new sale at the top and the line Offline. Changes pending.](/images/migration-guides/mysql-kotlin/after-offline-sale.png)
+  </Frame>
+
+  <Frame caption="Before: opening the app with no network shows an empty catalog.">
+    ![Baseline checkout screen with no products and an error banner](/images/migration-guides/mysql-kotlin/before-offline-cold-start.png)
+  </Frame>
+
+  <Frame caption="After: the full catalog comes from the local database.">
+    ![Full catalog and recent sales shown while offline, with the line Offline.](/images/migration-guides/mysql-kotlin/after-offline-cold-start.png)
+  </Frame>
+</Columns>
+
+The upload queue is in the local SQLite database, so a crash or power loss doesn't lose unsent sales. To check, force-stop the app while offline (`adb shell am force-stop com.example.pos`), then open it again. Queued sales still show in the recent-sales list, and they upload when the device reconnects.
+
+<Warning>
+  When the client SDK connects without a cached token, for example at app start, `fetchCredentials()` calls the backend API's token endpoint. If the backend API is down at that point, the app can't connect to the Service either. Reads from the local SQLite database still work. To keep downloads running through an API outage, store the last token on the device and return it from `fetchCredentials()` until it expires.
+</Warning>
+
+## Schema Changes
+
+MySQL schema changes need a few steps. For example, to add `discount DECIMAL(10,2) NULL` to `sale_lines`:
+
+1. Run `ALTER TABLE`. The Service reads it from the binlog, with no re-replication.
+2. On devices, existing rows don't get the new column until each row changes in MySQL. To backfill them, update every row, or redeploy the [Sync Config](/sync/streams/overview) to take a new snapshot.
+3. On the client, add `Column.real("discount")`. The client schema has no migrations.
+
+See [MySQL Specifics](/maintenance-ops/implementing-schema-changes#mysql-specifics) for the full workflow.
+
+## How This Compares with Room and WorkManager
+
+The usual Android alternative uses [Room](https://developer.android.com/training/data-storage/room) for the local database and [WorkManager](https://developer.android.com/develop/background-work/background-tasks/persistent) for uploads:
+
+|  | Room + WorkManager | PowerSync |
+| --- | --- | --- |
+| Upload path | An outbox table, a WorkManager job, backoff, and a "mark sent" step that you write | The upload queue and the client SDK's retry loop. You write `uploadData()` |
+| Changes made directly in MySQL | Reach devices only if you add triggers or CDC. Polling on `updated_at` can miss rows when commits finish out of order | Streamed from the binlog |
+| Server changes on top of unsynced local writes | Merge code that you write | Not needed: downloads wait for the upload queue |
+| Per-store data | A "changes since" endpoint and a cursor per store | A Sync Stream filtered by a token claim |
+| Idempotent write endpoint | You write it | You still write it (Step 5) |
+
+For the patterns behind each of the above, see [Demystifying Offline-First Architecture Jargon](/resources/architecture-guides/offline-first-architecture).
+
+## Next Steps
+
+<CardGroup cols={2}>
+  <Card title="MySQL Setup" icon="database" href="/configuration/source-db/setup#mysql">
+    Full MySQL source database setup.
+  </Card>
+
+  <Card title="Kotlin SDK" icon="code" href="/client-sdks/reference/kotlin">
+    Reference for the Kotlin SDK.
+  </Card>
+
+  <Card title="Offline-First Fundamentals" icon="book" href="/resources/architecture-guides/offline-first-architecture">
+    The terms and patterns behind this guide.
+  </Card>
+
+  <Card title="POS Architecture" icon="store" href="/resources/architecture-guides/offline-first-pos">
+    Conflict rules, price snapshots, and sync status for each POS device.
+  </Card>
+</CardGroup>

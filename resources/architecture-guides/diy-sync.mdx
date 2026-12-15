@@ -1,0 +1,217 @@
+---
+title: "DIY Sync: Issues to Look Out For and Plan Around"
+sidebarTitle: "DIY Sync Issues"
+description: "Issues a DIY offline sync system runs into in production (missed rows, deletes that come back, lost edits, devices that never match the server), why they're easy to miss, and how to spot them early."
+keywords:
+  - "diy sync"
+  - "offline sync"
+  - "delta sync"
+  - "incremental sync"
+  - "changes since"
+  - "updated_at cursor"
+  - "outbox"
+  - "soft deletes"
+  - "tombstones"
+  - "partial sync"
+  - "sync engine"
+---
+
+A developer can build the initial version of a simple offline-first app in a few days using:
+
+- an outbox on the device,
+- a "changes since" endpoint on the server, and
+- a `deleted_at` column for deletes.
+
+It works well in a demo, with a few users and little data. However, at scale, the same design creates a number of hard problems. These issues show up under load or months after launch, and most are silent: a device shows different data from the server, while nothing logs an error.
+
+When connectivity is available, a refresh fetches the data again and fixes a wrong screen. With full offline support and incremental sync, the device asks only for what changed since its last sync. A row it missed or got wrong stays wrong until the row changes again on the server, or until the user clears the app's local data and syncs from scratch. Users find that reinstalling fixes the issue, often before the team finds the bug.
+
+Each issue below has a known fix, and each fix is manageable alone. When they combine with [partial sync](/resources/architecture-guides/offline-first-architecture#partial-sync) and many users, problems compound, as [Every Fix Moves the Problem](#every-fix-moves-the-problem) shows. Together, the fixes add up to an ad-hoc sync engine.
+
+This page describes each problem, so you can plan for it before you build.
+
+None of the problems described here needs two users editing the same row: each can happen with a single user. See [Offline-First Fundamentals](/resources/architecture-guides/offline-first-architecture) for what each building block is.
+
+## How DIY Sync Usually Works
+
+There are several standard ways to find what changed since a device last synced:
+
+| Approach | How it works |
+| --- | --- |
+| Timestamp cursor | Every row has an `updated_at` column. The device saves its last sync time as a <Tooltip tip="The position the device has synced up to">cursor</Tooltip> and asks for rows changed since then. |
+| Sequence or change-log table | Each change is written to a table with an auto-increment key. The device asks for entries after the last one it saw. |
+| Row versions | The database stamps each written row with a version (`rowversion` in SQL Server, `xmin` in Postgres). |
+| Global version counter | A server-wide counter stamps the rows each write transaction changes. |
+| Per-device records | The server stores what each device has and compares against it. |
+| The database's replication stream | The server reads the database's own change log: Postgres logical replication, the MySQL binlog, or SQL Server CDC. |
+
+To send its own changes back, the device writes each change to a local [outbox](/resources/architecture-guides/offline-first-architecture#outbox-pattern) table. A background worker posts each entry and removes it once the server accepts or rejects it.
+
+## Getting Server Changes to Devices
+
+The read path (sync data to the device) generally goes wrong in one of four ways, as described below.
+
+### Late Commits Slip Past the Cursor
+
+`updated_at` (or a sequence value) is set before the transaction commits, but other sessions see the row only after the transaction is committed. A device that pulls in between moves its cursor past the row, and no later pull returns it. [Delta Sync (Incremental Pull)](/resources/architecture-guides/offline-first-architecture#delta-sync-incremental-pull) shows the query.
+
+To manifest, the problem needs two overlapping transactions, with the slower one committing second. That only happens under load.
+
+The symptom: one device shows an old value or misses a task, and the bug cannot be reproduced on other devices.
+
+For example:
+
+| Time | What happens |
+| --- | --- |
+| 10:00:00 | Transaction A updates todo `1` (`updated_at = 10:00:00`), then keeps writing to the rest of the list |
+| 10:00:01 | Transaction B updates todo `2` (`updated_at = 10:00:01`) and commits |
+| 10:00:02 | The device pulls, gets todo `2`, and saves cursor `10:00:01` |
+| 10:00:03 | Transaction A commits. Todo `1` is older than the cursor |
+
+Every timestamp here is correct and from one server clock: the gap is commit order, not clock skew.
+
+The other cursor types have the same gap:
+
+- **Sequences and change-log tables:** IDs are allocated at insert and become visible at commit, so ID 5 can be visible before ID 4.
+- **Row versions** are assigned before commit too. In SQL Server, reading `@@DBTS` misses rows in open transactions, and `MIN_ACTIVE_ROWVERSION()` is safe but holds every device behind the oldest open transaction. In Postgres, `xmin` with snapshot checks is safe but stalls the same way.
+
+Re-reading the last few seconds (a lookback window) trades missed rows for duplicates. It still misses any transaction that was open longer than the window.
+
+### Writes That Skip `updated_at` Never Sync
+
+A timestamp cursor sees only writes that move `updated_at`. Writes from outside app code can miss the timestamp update: a backfill after a migration, a batch `UPDATE` or bulk insert, an admin script, or another service writing to the same tables. Framework hooks or telling your coding agent to always set `updated_at` cover app code only.
+
+For example, a support script runs `UPDATE todos SET completed = true WHERE list_id = '<list-id>';` without setting `updated_at`. Every device keeps the old state.
+
+Ops work triggers it, months after launch, while the app's own writes keep syncing.
+
+You see it when a fix made in the database doesn't reach phones, or when older records have blank fields after an app update. The device never asks for those rows again.
+
+A trigger on every synced table catches most of these, but the team has to maintain it: every new table needs one, and a bulk load can skip triggers. If the sync endpoint joins in data from a related table, a change there doesn't move the row's `updated_at` either: renaming a project leaves its tasks showing the old name.
+
+An app update that adds a synced column, such as `todos.due_date`, misses data the same way. The old app version stored those rows without the column, and their `updated_at` hasn't moved since, so the new column stays empty for them while new rows look fine. The DIY fix is a forced resync on every such upgrade.
+
+### Deletes Don't Arrive, Then Come Back
+
+A "changes since" query can't return a hard-deleted row, so devices keep it.
+
+The usual fix is a `deleted_at` column, which every query and unique constraint then has to account for, or a deletion table. Either way, tombstones pile up, so teams purge them after some number of days. A device offline for longer than that never sees the tombstone and keeps the row.
+
+A user reports that a list they deleted weeks ago is back on one device, which looks like user error. That device keeps the row until the user clears the app's data.
+
+For example, a user deletes a list in March, and tombstones are purged after 30 days. A spare tablet that sat in a drawer reconnects in May and still shows the list.
+
+Forcing a full resync on any device that last synced before the purge costs it a full download, and its pending edits have to survive the reset (see [Tombstones (Soft Deletes)](/resources/architecture-guides/offline-first-architecture#tombstones-soft-deletes)).
+
+This issue needs a device offline for longer than the retention window, so it shows up months into production.
+
+### Access Changes Never Reach the Device
+
+When a user loses access (a task is reassigned, or they leave a project), the [delta query](/resources/architecture-guides/offline-first-architecture#partial-sync) stops returning those rows and never tells the device to delete them. When a user gains access, the existing rows are older than the cursor and never arrive. Both can happen through another table, like `project_members`, without any change to the synced rows.
+
+For example, a task moves from user `A` to user `B` in a shared project. `B`'s phone gets the task, because reassigning it updated the row, but not the task's older notes. `A`'s phone still shows the task and its notes.
+
+You see it when a user says part of a project is missing, or when a security review finds users who can see records they shouldn't. Online, each screen checks access again. Offline, the device keeps what it has.
+
+Resyncing on every membership change still misses row-by-row changes like the reassigned task. Handling those needs state the server keeps per device.
+
+## Getting Device Changes to the Server
+
+Most DIY designs already handle uploads with care: an outbox, [idempotency keys](/resources/architecture-guides/offline-first-architecture#idempotency-key), and retries. Two issues still get through.
+
+### A Download Overwrites an Edit That Hasn't Uploaded
+
+The device applies a downloaded copy of a row over a local edit that hasn't reached the server yet, and the edit disappears. Pushing before pulling, the usual advice, still leaves three ways for this to happen:
+
+1. The outbox was empty when the pull started. The user edits a row while the response downloads, and applying the response overwrites the edit.
+2. The upload was acknowledged, but the pull was served from a read replica, or computed before the write committed, so it brings back the old value.
+3. Two sync runs overlap (app resume, a timer, a push notification), and one applies a pull in the middle of the other's upload.
+
+If the outbox stores only the row ID and the worker reads the current row when it uploads, it sends the overwritten value to the server, and the edit is gone everywhere.
+
+You see it when users say a change disappeared, or see a value flip back and forth.
+
+Whether the overwrite happens depends on timing (reconnects, slow responses, replica lag), so it's intermittent.
+
+Fixing it takes an outbox check on every applied pull, and pulls that never return data older than an acknowledged upload.
+
+### Local Changes Never Converge with the Server
+
+The server rejects or changes a write, and nothing brings the correction back, so the device keeps its own version indefinitely. This takes three forms:
+
+- **Rejected:** the write fails validation, a permission check, or a constraint.
+- **Changed:** the server clamps a value, fills in a default, or computes a field.
+- **Side effects:** a trigger changes other rows the device holds, like a stock level or an order total.
+
+A rejected write doesn't change the server row, so `updated_at` doesn't move and no pull returns it. A typical outbox worker removes the entry on a 4xx response, and with it the only record that the local row was never confirmed. Some DIY pulls also skip rows the device itself wrote, so a value the server changed never comes back.
+
+For example, a cashier refunds a sale offline. On reconnect, the server rejects the refund: the sale is past the refund window, which only the server checks. The cashier's device still shows the refund; the server and every other device don't.
+
+You see it when a user's phone and the web app show different values. Nothing on the server triggers a correction.
+
+A crash can do the same. If the app saves a change and queues it in separate steps, a crash between them leaves a change the server never gets. If it saves the cursor before it applies the downloaded rows, a crash skips those rows for good. One local transaction for each write and each apply prevents both.
+
+The server and the other devices are right, so only the one device shows the wrong state. The rejection is one 4xx among many in the server logs.
+
+Returning the server's row in each upload response, the usual fix, covers the row the write touched, but not rows a trigger changed. The rejected change also has to be kept somewhere or shown to the user, which is more state.
+
+## Every Fix Moves the Problem
+
+Each common fix runs into the next problem:
+
+1. **Timestamps, sequences, or row versions** have the gaps above.
+2. **A global version counter** closes the late-commit gap, but every write transaction now waits on one counter, and scripts still have to update it.
+3. **Per-device records** fix access changes and deletes, at the cost of state the server keeps for every device.
+4. **Reading the database's replication stream** gives commit order and sees deletes and script writes, but you now run a replication consumer (slots or binlog retention, catch-up, re-snapshots) and still have to turn table changes into each user's data.
+
+Each requirement alone is manageable. If every user gets all the data, one global change log works. If you send everything on every sync, a per-user filter works.
+
+With partial sync, incremental sync, and many users together, the server has to find each user's changes since that user's last sync, filtered to the data that user can see. That takes per-device state or an expensive filtered scan, and either one grows with the number of users, the data each one can see, and how long they've been offline.
+
+Linear runs its own sync engine and still had to rebuild how it serves these deltas, as [Rebuilding Linear's delta sync read path](https://linear.app/now/rebuilding-delta-sync-read-path) describes. Some of its largest workspaces produce close to one million sync actions a day, and a client offline for a few hours can come back hundreds of thousands of actions behind, filtered by what each user can access. In their words, "storing a change log and serving a change log are different problems."
+
+At that point, the team is building and running a sync engine: change capture, per-user partitions, catch-up, and the device-side upload rules.
+
+## Where PowerSync Fits
+
+The download issues above come from working out changes from row values on request. The upload issues come from a device that can't tell which of its changes the server has confirmed.
+
+The PowerSync Service reads the source database's replication stream in commit order. A late commit can't slip past a cursor, script writes arrive like app writes, and hard deletes in the replication stream become remove operations, with no tombstone retention window to purge (see [Compacting Buckets](/maintenance-ops/compacting-buckets)).
+
+The PowerSync Service computes each [bucket](/architecture/powersync-service#deduplication-for-scalability)'s operations ahead of time, and users who sync the same data share buckets. Each client says which operations it already has, so the PowerSync Service keeps no record of what each device holds. [Sync Streams](/sync/streams/overview) define each user's data. When access changes, the device downloads the new data, or has the old data removed, the next time it syncs.
+
+On the device, the client SDK applies only whole [checkpoints](/architecture/consistency), and holds new server data while uploads are pending (except streams marked [Priority 0](/sync/streams/prioritized-sync#special-case-priority-0)). Once its uploads are confirmed, it replaces local data with the server's version, so the device ends up matching the server.
+
+If your backend rejects a write, the client SDK rolls the change back on the device once it syncs. The user's change is lost unless your backend keeps it, for example in a table of rejected writes that someone reviews. See [Rejected Writes](/handling-writes/write-path/concepts#rejected-writes).
+
+With the default client schema, an app update that adds a synced column shows its values for rows already on the device. On Postgres and MySQL, the value from `ADD COLUMN … DEFAULT` isn't replicated for existing rows, so each row needs an update before the value syncs (see [Implementing Schema Changes](/maintenance-ops/implementing-schema-changes)).
+
+PowerSync handles the per-client state, deltas and fan-out, but sync cost still grows with the number of buckets each user syncs, with a default limit of 1,000, beyond which sync fails. Stream design matters: see [Reducing Bucket Count](/sync/advanced/reducing-bucket-count).
+
+You still own:
+
+- The write endpoint, its validation, and what happens to rejected writes and to [writes that keep failing](/handling-writes/write-path/concepts#blocked-transactions).
+- Replication slot or binlog retention on the source database, and scheduled compaction if you self-host.
+- A record of deleted IDs, if a late upload must not bring a deleted row back.
+
+For a full DIY design mapped to PowerSync, see [What PowerSync Removes from a DIY Design](/resources/architecture-guides/offline-first-pos#what-powersync-removes-from-a-diy-design).
+
+## Next Steps
+
+<CardGroup cols={2}>
+  <Card title="Offline-First Fundamentals" href="/resources/architecture-guides/offline-first-architecture">
+    What each building block is, and what PowerSync changes for each.
+  </Card>
+
+  <Card title="Consistency" href="/architecture/consistency">
+    How checkpoints keep the local database consistent.
+  </Card>
+
+  <Card title="Write Path Concepts" href="/handling-writes/write-path/concepts">
+    Rejected writes, and how local changes are rolled back.
+  </Card>
+
+  <Card title="PowerSync Setup Guide" href="/intro/setup-guide">
+    Connect your source database and add the client SDK to your app.
+  </Card>
+</CardGroup>

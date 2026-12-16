@@ -171,7 +171,7 @@ Otherwise, use the PowerSync SQLite Collection. For React Native apps, also use 
       </Tab>
     </Tabs>
 
-    Create one `PowerSyncClient` for your app. All collections that use the same client share one connection to the PowerSync Service.
+    In the browser, create one `PowerSyncClient` for the signed-in user. All collections that use the same client share one connection to the PowerSync Service.
 
     - `endpoint` is your PowerSync Service URL.
     - `getToken` returns a PowerSync JWT for the current user. See [Authentication](/configuration/auth/overview).
@@ -252,6 +252,88 @@ Otherwise, use the PowerSync SQLite Collection. For React Native apps, also use 
     </Card>
   </Tab>
 </Tabs>
+
+### Server-Side Rendering
+
+With TanStack DB 1.0 RC, you can load the initial data for server-side rendering (SSR) in two ways.
+
+- **PowerSync Direct** reuses the same collection definitions, Sync Streams, and access restrictions on the server and in the browser. Both start their own sync.
+- **Your existing backend** can fetch just the rows the page needs. This can speed up the first render, but you maintain a separate read path and keep its permissions consistent with your Sync Streams.
+
+Both examples use this helper to preload a live query and send only its results to the browser.
+
+```ts
+import { DbClient, type LiveQueryOptions } from '@tanstack/db';
+
+async function renderQuery(query: LiveQueryOptions) {
+  const db = new DbClient({ runtime: 'server' });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error('Server sync timed out')), 5000);
+    });
+    await Promise.race([db.preloadLiveQuery(query), timeout]);
+    return db.dehydrate({ shouldDehydrateCollection: () => false });
+  } finally {
+    clearTimeout(timer);
+    await db.cleanup();
+  }
+}
+```
+
+Use the same query key, filters, and result fields on both sides. See [TanStack DB's SSR guide](https://tanstack.com/db/latest/docs/guides/ssr) for hydration in your framework.
+
+#### Using PowerSync Direct on the Server
+
+The [TanStack Start](https://github.com/powersync-ja/powersync-js/tree/36ac9fa19da84739ec42f180f90a0dc963d5a164/demos/tanstack-start-todolist-tanstackdb) and [Next.js](https://github.com/powersync-ja/powersync-js/tree/36ac9fa19da84739ec42f180f90a0dc963d5a164/demos/nextjs-todolist-tanstackdb) demos share `createQueries` between the server and browser. The server uses it to preload the tasks for one list.
+
+```ts
+import { PowerSyncClient } from '@tanstack/powersync-direct-db-collection';
+import { createQueries } from './powersync/Queries';
+
+function renderTasks(endpoint: string, getToken: () => Promise<string>, listId: string) {
+  const client = new PowerSyncClient({ endpoint, getToken });
+  const { tasks } = createQueries({ client, mode: 'eager' });
+  return renderQuery(tasks(listId));
+}
+```
+
+A task can appear before the browser's collection contains it. Wait for the row to sync before calling `collection.update()` or `collection.delete()`.
+
+#### Loading Initial Data From Your Backend
+
+Fetch authorized rows from MongoDB, Supabase, Postgres, or an API. Use `localOnlyCollectionOptions` on the server and PowerSync Direct in the browser. Match the IDs and field types that the browser's `parse` function returns.
+
+This example uses the `Todo` type from the in-memory collection quick start.
+
+```ts
+import { collectionOptions, eq, localOnlyCollectionOptions } from '@tanstack/db';
+
+function renderTodos(rows: Todo[], listId: string) {
+  const todos = collectionOptions(
+    localOnlyCollectionOptions({
+      id: 'todos',
+      getKey: (todo: Todo) => todo.id,
+      initialData: rows
+    })
+  );
+
+  return renderQuery({
+    queryKey: ['todos', listId],
+    query: (q) => q.from({ todos }).where(({ todos }) => eq(todos.list_id, listId))
+  });
+}
+
+// In your server loader:
+// const rows: Todo[] = await loadTodosForUser(user, listId);
+// return renderTodos(rows, listId);
+```
+
+If your backend returns changes that the PowerSync Service hasn't replicated yet, the first live result can briefly show older data.
+
+#### Can the Browser Resume Sync?
+
+No. The browser receives query results without the server's sync state, so it starts a new sync.
 
 ### Framework Support
 

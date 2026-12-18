@@ -1,0 +1,34 @@
+This example uses the native OP-SQLite adapter. For an existing database, pass the directory your app already uses as both `location` and `dbLocation`.
+
+```typescript
+import { open } from '@op-engineering/op-sqlite';
+import { PowerSyncDatabase } from '@powersync/react-native';
+
+const dbFilename = 'powersync.sqlite';
+const sqlite = open({ name: dbFilename, location: dbLocation });
+try {
+  const pageSize = async () =>
+    (await sqlite.execute('PRAGMA page_size')).rows[0]?.page_size;
+  if (await pageSize() !== 16384) {
+    const mode = (await sqlite.execute('PRAGMA journal_mode')).rows[0]?.journal_mode;
+    if (mode === 'wal') {
+      const result = await sqlite.execute('PRAGMA journal_mode = DELETE');
+      if (result.rows[0]?.journal_mode !== 'delete') {
+        throw new Error('Could not switch SQLite out of WAL mode.');
+      }
+    }
+    await sqlite.execute('PRAGMA page_size = 16384');
+    await sqlite.execute('VACUUM');
+    if (await pageSize() !== 16384) {
+      throw new Error('SQLite did not adopt 16 KiB pages.');
+    }
+  }
+} finally {
+  sqlite.close();
+}
+
+const db = new PowerSyncDatabase({
+  schema,
+  database: { dbFilename, dbLocation },
+});
+```

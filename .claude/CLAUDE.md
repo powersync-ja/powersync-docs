@@ -78,6 +78,7 @@ Use these conventions in authored prose, subject to the exceptions for exact tec
 | sync | synchronization |
 | Postgres | PostgreSQL |
 | partial sync | dynamic partial replication |
+| local database | local-first database (local-first names an architecture, not a database) |
 | PowerSync Service | powersync service |
 | the Service | the service, when referring to PowerSync |
 | Sync Rules | sync rules |

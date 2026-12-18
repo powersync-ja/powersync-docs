@@ -1,6 +1,6 @@
 ---
 title: "Migrating a MySQL and React Native (Expo) Point of Sale App to Offline-First"
-description: "Make an online-only React Native (Expo) point-of-sale (POS) app work offline with PowerSync, while you keep MySQL and your existing Node.js API."
+description: "Make an online-only React Native (Expo) point-of-sale (POS) app work offline with PowerSync, while you keep your data in MySQL and reuse your existing Node.js API."
 sidebarTitle: "MySQL and React Native (Expo)"
 keywords:
   - "mysql"
@@ -26,15 +26,15 @@ keywords:
 
 A React Native (Expo) point-of-sale (POS) app with a MySQL backend must keep ringing up sales when the store's internet connection drops.
 
-The example app is written in TypeScript and runs on Android. Its backend is a Node.js and [Express](https://expressjs.com/) API on MySQL, also in TypeScript. The migration keeps the MySQL tables and changes one backend API endpoint. The app gets a local SQLite database, and it reads from and writes to only that database, online or offline. PowerSync syncs the local database with MySQL.
+The example app is written in TypeScript and runs on Android. Its backend is a Node.js and [Express](https://expressjs.com/) API on MySQL, also in TypeScript. The migration to PowerSync keeps the MySQL tables and changes one backend API endpoint. The app gets a local SQLite database, and it reads from and writes to only that database, whether it's online or offline. PowerSync syncs the local database with MySQL.
 
-The POS app is only an example. The same architecture and migration steps apply to other React Native apps with a REST API on MySQL.
+The POS app is only an example. The same architecture and migration steps apply to any React Native app with a backend API on MySQL.
 
 The [companion repo](https://github.com/powersync-community/powersync-pos-mysql-react-native-demo) has both versions: the original REST app on the `main` branch, and the PowerSync version on the `powersync-expo` branch. To run the app on an emulator, see the repo's [README](https://github.com/powersync-community/powersync-pos-mysql-react-native-demo#readme).
 
 ## The Starting Point: An Online-Only REST App
 
-The app calls the backend API for everything.
+The initial version of the app calls the backend API for every read and write, and waits for the response.
 
 ```mermaid
 flowchart LR
@@ -81,7 +81,7 @@ CREATE TABLE sale_lines (
 
 If your tables use `AUTO_INCREMENT` keys, the device writes a UUID column and the backend maps it to the integer key: see [Sequential ID Mapping](/client-sdks/advanced/sequential-id-mapping).
 
-The backend API signs RS256 tokens with `sub` set to the terminal ID and a `store_id` claim, and publishes its public key at `/.well-known/jwks.json`. The app's `api` client caches the token, and on a 401 it fetches a new one and retries once.
+The backend API signs RS256 tokens with `sub` set to the terminal ID and a `store_id` claim, and publishes its public key at `/.well-known/jwks.json`. The app's `api` client caches the token, and on a 401 it fetches a new one and retries once. The repo's `POST /api/auth/token` endpoint stands in for your real authentication flow.
 
 `POST /api/sales` records a sale or a refund. It enforces this app's one business rule: a second refund of the same sale gets a 409, "This sale was already refunded." Ordinary sales are always accepted.
 
@@ -122,9 +122,9 @@ async function charge() {
 
 ## Migrating to Offline-First with PowerSync
 
-The app reads and writes its local SQLite database. The [PowerSync Service](/architecture/powersync-service) streams changes from MySQL's binlog to the device. The [client SDK](/client-sdks/reference/react-native-and-expo) calls your [mutation uploader](/configuration/app-backend/client-side-integration#mutation-uploader), which posts local writes to the existing backend API.
+After the migration is complete, the app reads and writes only its local SQLite database. The [PowerSync Service](/architecture/powersync-service) streams changes from MySQL's binlog to the device. The [client SDK](/client-sdks/reference/react-native-and-expo) calls your [mutation uploader](/configuration/app-backend/client-side-integration#mutation-uploader), which posts local writes to the existing backend API.
 
-For the full diff of the migration, including the backend API change, see the [comparison between `main` and `powersync-expo`](https://github.com/powersync-community/powersync-pos-mysql-react-native-demo/compare/main...powersync-expo) in the companion repo.
+For a full diff of the migration, including the backend API change, look at the [comparison between `main` and `powersync-expo`](https://github.com/powersync-community/powersync-pos-mysql-react-native-demo/compare/main...powersync-expo) in the companion repo.
 
 ```mermaid
 flowchart LR
@@ -211,9 +211,9 @@ When you finish, help me run these checks:
 
 ## Step 1: Prepare MySQL for Binlog Replication
 
-Devices need changes from every writer to MySQL, not only the backend API. The PowerSync Service reads them from the [binary log](https://dev.mysql.com/doc/refman/8.4/en/binary-log.html) and streams them to devices as [deltas](/resources/architecture-guides/offline-first-architecture#delta-sync-incremental-pull).
+Devices need to show changes made by every writer to MySQL, not only the backend API. The PowerSync Service reads these from the [binary log](https://dev.mysql.com/doc/refman/8.4/en/binary-log.html) and streams them to devices as [deltas](/resources/architecture-guides/offline-first-architecture#delta-sync-incremental-pull).
 
-This step needs someone who can change MySQL's server options, restart it, and grant privileges. For the binlog and GTID options, the replication user, and managed MySQL such as Aurora, follow [MySQL Setup](/configuration/source-db/setup#mysql).
+This step needs someone who can change MySQL's server options, restart it, and grant privileges. For detailed information about the binlog and GTID options, the replication user, and managed MySQL instances such as Aurora, see [MySQL Setup](/configuration/source-db/setup#mysql).
 
 ### The Setup Script
 
@@ -247,7 +247,7 @@ The companion repo turns on GTID in `docker-compose.yml` and creates the replica
 
 ## Step 2: Run the PowerSync Service
 
-Devices get their data from the [PowerSync Service](/architecture/powersync-service), which holds each device's sync data and streams changes to it.
+Devices download their data from the [PowerSync Service](/architecture/powersync-service), which holds each device's sync data and streams changes to it.
 
 ### PowerSync Cloud
 
@@ -257,7 +257,7 @@ PowerSync Cloud [Private Endpoints](/configuration/source-db/private-endpoints) 
 
 ### Self-Hosted PowerSync
 
-The companion repo [self-hosts](/intro/self-hosting) the Service (`journeyapps/powersync-service:1.31.1`) with Docker Compose, in its [`docker-compose.yml`](https://github.com/powersync-community/powersync-pos-mysql-react-native-demo/blob/powersync-expo/docker-compose.yml). A self-hosted Service also needs a database for [bucket storage](/configuration/powersync-service/self-hosted-instances): MongoDB or Postgres. The repo runs `mongo:8.0.40`. If you don't want to run either, use PowerSync Cloud. On a self-hosted Service, schedule the `compact` command. See [Compacting Buckets](/maintenance-ops/compacting-buckets#self-hosted-powersync).
+The companion repo [self-hosts](/intro/self-hosting) the Service (`journeyapps/powersync-service:1.31.1`) with Docker Compose, in its [`docker-compose.yml`](https://github.com/powersync-community/powersync-pos-mysql-react-native-demo/blob/powersync-expo/docker-compose.yml). A self-hosted Service also needs a database for [bucket storage](/configuration/powersync-service/self-hosted-instances), which can be MongoDB or Postgres. The repo runs `mongo:8.0.40`. If you don't want to run either, use PowerSync Cloud. On a self-hosted Service, schedule the `compact` command. See [Compacting Buckets](/maintenance-ops/compacting-buckets#self-hosted-powersync).
 
 The repo's Service config:
 
@@ -426,11 +426,11 @@ If your app signs a device out or re-enrolls it, call `disconnectAndClear()` onl
 
 ## Step 5: Move Writes to the Upload Queue
 
-A sale must be saved even with no network, and it must reach MySQL [exactly once](/resources/architecture-guides/offline-first-architecture#exactly-once-delivery). PowerSync records every local write in its upload queue, in the same transaction as the write. The upload queue does the job of an [outbox](/resources/architecture-guides/offline-first-architecture#outbox-pattern).
+A sale must be saved even when there is no network available, and it must reach the MySQL database [exactly once](/resources/architecture-guides/offline-first-architecture#exactly-once-delivery). PowerSync records every local write in its upload queue, in the same transaction as the write. The upload queue does the job of an [outbox](/resources/architecture-guides/offline-first-architecture#outbox-pattern).
 
 ### Record a Sale Locally
 
-Ringing up a sale becomes one local transaction: insert the sale, then its line items. `charge()` makes no network call, so it has no network error path. The screens update through their watched queries ([read-your-writes](/resources/architecture-guides/offline-first-architecture#optimistic-ui-read-your-writes)):
+Ringing up a sale becomes a single local transaction: insert the sale, then its line items. `charge()` makes no network call, so it has no network error path. The screens update through their watched queries ([read-your-writes](/resources/architecture-guides/offline-first-architecture#optimistic-ui-read-your-writes)):
 
 ```tsx src/app/index.tsx
 /** Records the sale locally, in one transaction. The client SDK queues it for upload. */
@@ -457,11 +457,11 @@ The device generates every ID with PowerSync's `uuid()` function inside the tran
 
 The `strftime()` format matches how the Service sends `DATETIME(3)`, so local and synced rows sort the same way. The backend API takes `store_id` from the token, so the device doesn't write it.
 
-A refund is one `INSERT` into `sales`, with `uuid()` for its ID, `kind = 'refund'`, and `original_sale_id` set. A device can refund a sale that hasn't uploaded yet, because the device created that sale's ID. See [Make Sales Append-Only](/resources/architecture-guides/offline-first-pos#4-make-sales-append-only).
+A refund is one `INSERT` into `sales`, with `uuid()` for its ID, `kind = 'refund'`, and `original_sale_id` set. While offline, a device can refund a sale that hasn't uploaded yet, because the device created that sale's ID. See [Make Sales Append-Only](/resources/architecture-guides/offline-first-pos#4-make-sales-append-only).
 
 ### Upload Through the Existing API
 
-The client SDK calls the mutation uploader while the upload queue has writes. Each call posts one sale and its lines to the existing endpoint:
+The client SDK calls the mutation uploader whenever the upload queue has writes. Each upload call posts one sale and its lines to the existing endpoint:
 
 ```ts src/lib/uploader.ts
 // rejections (not shown): the store that the screen's banner reads. Production: it's lost on restart.
@@ -505,9 +505,9 @@ The uploader sends money as strings with two decimals, and the backend API store
 
 The `rejections` store is in [`uploader.ts`](https://github.com/powersync-community/powersync-pos-mysql-react-native-demo/blob/powersync-expo/app/src/lib/uploader.ts), and the screen's banner reads it.
 
-The backend API returns a 4xx only for a refund it can't apply or a malformed request. The mutation uploader handles each response as [Use Your Existing API](/handling-writes/write-path/existing-api) describes. The companion repo has one write endpoint. If your app has several, route each table or operation to its own endpoint in the mutation uploader.
+The backend API returns a 4xx only for a refund that it can't apply or a malformed API request. The mutation uploader handles each response as [Use Your Existing API](/handling-writes/write-path/existing-api) describes. The companion repo has only one write endpoint. If your app has several, route each table or operation to its own endpoint in the mutation uploader. Or send each transaction to one endpoint that routes its operations in the backend API, as the [Reference Write Implementation](/handling-writes/write-path/reference-write-implementation) does.
 
-The client SDK runs the upload loop from `connect()` while the app runs. While it's connected to the Service, it retries uploads that throw. While the Service is down, each new write starts another upload of the queue, oldest first, as long as the backend API responds. See [When `uploadData()` is Called](/configuration/app-backend/client-side-integration#when-uploaddata-is-called) for when the client SDK calls your mutation uploader. For uploads while the app is in the background, see [Background Syncing](/client-sdks/advanced/background-syncing).
+The client SDK runs the upload loop from `connect()` while the app runs. While it's connected to the Service, it retries uploads that throw an error. While the Service is down, each new write starts another upload of the queue, oldest first, as long as the backend API responds. See [When `uploadData()` is Called](/configuration/app-backend/client-side-integration#when-uploaddata-is-called) for when the client SDK calls your mutation uploader. For uploads while the app is in the background, see [Background Syncing](/client-sdks/advanced/background-syncing).
 
 ### Change One Endpoint in the Backend API
 
@@ -581,7 +581,7 @@ Deploy this endpoint change before any device runs the new app. The old endpoint
 
 ### Business Rules Stay in the Backend API
 
-Many POS apps block refunds while offline, so allowing them is a choice. If your app allows them, the backend API must reject a second refund of the same sale, including one recorded offline: that device's upload gets the 409, and a banner tells the cashier. In production, record the rejected refund for a supervisor to review. See [Write Down Your Conflict Rules](/resources/architecture-guides/offline-first-pos#9-write-down-your-conflict-rules).
+Many POS apps block refunds while offline, so allowing them is a design choice. If your app allows them, the backend API must reject a second refund of the same sale, including one recorded offline: that device's upload gets the 409, and a banner tells the cashier. In production, record the rejected refund for a supervisor to review. See [Write Down Your Conflict Rules](/resources/architecture-guides/offline-first-pos#9-write-down-your-conflict-rules).
 
 <Columns cols={2}>
   <Frame caption="Before: the second refund rejected while online.">

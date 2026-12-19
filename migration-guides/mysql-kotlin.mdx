@@ -141,7 +141,7 @@ flowchart LR
 |  | Before | After |
 | --- | --- | --- |
 | Reads | REST calls | Watched local SQLite queries. The UI updates live. |
-| Writes | `POST` that fails offline | Write to SQLite. The client SDK adds the write to the [upload queue](/architecture/client-architecture#writing-data-via-sqlite-database-and-upload-queue) and calls your connector's `uploadData()` ([Step 5](#step-5-move-writes-to-the-upload-queue)) to post it. Network errors and 5xx responses are retried. |
+| Writes | `POST` that fails offline | Write to SQLite. The client SDK adds the write to the [upload queue](/architecture/client-architecture#writing-data-via-sqlite-database-and-upload-queue) and calls your mutation uploader ([Step 5](#step-5-move-writes-to-the-upload-queue)) to post it. Network errors and 5xx responses are retried. |
 | Back-office changes | Seen after a refresh | Appear on the device without a refresh. |
 | IDs | Server `UUID()` default | Generated on the device with `uuid()` (same `CHAR(36)` column). |
 | Backend API | REST endpoints | Read endpoints are no longer needed once every device runs the new app. `POST /api/sales` stays and accepts the sale ID that the device generated. |
@@ -188,12 +188,12 @@ Then ask me, in one batch, everything that you can't determine and that affects 
 
 These come from the guide. Treat them as requirements:
 
-- Use `com.powersync:core` version 1.16.1 or later, not the Room or SQLDelight integration. It needs `compileSdk = 37`.
+- Use `com.powersync:core` version 1.16.1 or later, not the Room or SQLDelight integration. It needs `compileSdk = 37`. Connect with `connect(endpoint, authenticator, uploader)`, an `Authenticator`, and a `MutationUploader`.
 - Use MySQL 5.7 or later, and connect to the primary, never a replica. Turn GTID on, with binlog format `ROW` and row image `FULL`, set globally.
 - Tables the app writes use `CHAR(36)` UUID primary keys, not `BINARY(16)`. If they use `AUTO_INCREMENT`, follow Sequential ID Mapping: https://docs.powersync.com/client-sdks/advanced/sequential-id-mapping.md
-- Generate IDs with `uuid()` inside the SQLite `INSERT` (a parent's ID from `SELECT uuid()` in the same transaction). `uploadData()` forwards the entry's `id`.
+- Generate IDs with `uuid()` inside the SQLite `INSERT` (a parent's ID from `SELECT uuid()` in the same transaction). The mutation uploader forwards the entry's `id`.
 - `DATETIME(3)` columns hold UTC. Device timestamps come from `strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`.
-- Keep MySQL's `DECIMAL` columns (no schema change). `DECIMAL` syncs as a `REAL`, so declare it `real`. `uploadData()` sends the `opData` string, and the backend API parses it as `BigDecimal`. No `Double` on the upload path.
+- Keep MySQL's `DECIMAL` columns (no schema change). `DECIMAL` syncs as a `REAL`, so declare it `real`. The mutation uploader sends the `opData` string, and the backend API parses it as `BigDecimal`. No `Double` on the upload path.
 - Put the scope key (the column each stream filters on, such as `store_id`) on every synced table, so stream queries filter on it without a `JOIN`: https://docs.powersync.com/sync/advanced/reducing-bucket-count.md#denormalizing-the-scope-key
 - Sync each device's own writes back to it. Otherwise, uploaded rows disappear from the device at the next checkpoint.
 - Tokens carry `kid`, `aud`, `sub`, `iat`, and `exp` (at most 24 hours apart), plus every claim the streams filter on.
@@ -201,8 +201,8 @@ These come from the guide. Treat them as requirements:
 - In write endpoints, don't use `INSERT … ON DUPLICATE KEY UPDATE`, `INSERT IGNORE`, or JPA `save()`.
 - Bind timestamps as UTC `LocalDateTime`, not `Instant`.
 - Run write endpoints at `READ COMMITTED`, so a business rule that waits on a lock sees rows committed during the wait.
-- In `uploadData()`, handle every entry in the transaction, or fail. Never complete a transaction with an entry you didn't send.
-- In `uploadData()`, classify every response. Have the API client refresh the token on a 401 and retry once. On any other 4xx, the write is rejected: remove it from the queue, and tell the user. Keep each rejected write (a local table, or a dead-letter table on the server) so none is lost silently. Let everything else propagate so the client SDK retries. Never call `complete()` after a retryable error you swallowed.
+- In your mutation uploader, handle every entry in the transaction, or fail. Never complete a transaction with an entry you didn't send.
+- In your mutation uploader, classify every response. Have the API client refresh the token on a 401 and retry once. On any other 4xx, the write is rejected: remove it from the queue, and tell the user. Keep each rejected write (a local table, or a dead-letter table on the server) so none is lost silently. Let everything else propagate so the client SDK retries. Never call `complete()` after a retryable error you swallowed.
 - Keep business rules in the backend API. Don't move them to the client.
 
 ## Verify
@@ -359,27 +359,27 @@ class PosApp : Application() {
         super.onCreate()
         // ...read this device's terminal ID and create the Api client.
         val db = PowerSyncDatabase(factory = DatabaseDriverFactory(this), schema = AppSchema, dbFilename = "pos.db")
-        val connector = PosConnector(api)
+        val uploader = SaleUploader(api) // Step 5
         val scope = MainScope()
-        scope.launch { db.connect(connector) } // Works offline too. The client SDK keeps retrying in the background.
+        // Works offline too. The client SDK keeps retrying in the background.
+        // POWERSYNC_URL is your PowerSync Cloud instance URL, or your self-hosted Service's URL.
+        scope.launch { db.connect(endpoint = POWERSYNC_URL, authenticator = ApiAuthenticator(api), uploader = uploader) }
         // Production: on a fresh install with no network, the catalog is empty until the first sync.
         // Wait for db.waitForFirstSync(), or show a syncing state until db.currentStatus.hasSynced is true.
     }
 }
 ```
 
-The connector's `fetchCredentials()` gets a token from the backend API's existing token endpoint:
+`resolveCredentials()` returns the backend API's own token. The client SDK doesn't cache it, so the `Api` class does. See [When `resolveCredentials()` is Called](/configuration/app-backend/client-side-integration#when-resolvecredentials-is-called).
 
-```kotlin PosConnector.kt
-class PosConnector(private val api: Api) : PowerSyncBackendConnector() {
-    // The latest rejected write. The screen collects it and shows it as a banner.
-    val rejection = MutableStateFlow<String?>(null)
+```kotlin Sync.kt
+/** Gives PowerSync the API's own token. The PowerSync Service checks it against the API's JWKS. */
+class ApiAuthenticator(private val api: Api) : Authenticator {
+    // Cached in Api: calls the API on first use and after invalidateCredentials().
+    override suspend fun resolveCredentials() = api.token()
 
-    // Called when the client SDK connects without a cached token, and when the token expires.
-    override suspend fun fetchCredentials() =
-        PowerSyncCredentials(endpoint = POWERSYNC_URL, token = api.fetchToken().token)
-
-    // uploadData: see Step 5
+    // The client SDK calls this when the PowerSync Service rejects the token, for example after it expires.
+    override fun invalidateCredentials() = api.clearToken()
 }
 ```
 
@@ -404,7 +404,7 @@ The screen collects it with `collectAsState()`.
 
 ### Code You Add
 
-- The connector, the schema, and the watched queries above.
+- The authenticator, the mutation uploader (Step 5), the schema, and the watched queries above.
 - A sync status line that shows whether the device is offline and whether writes are waiting to upload. See [Step 7](#step-7-test-offline-behavior).
 - In production, a diagnostics view of the sync status and upload queue length. See [SDK Diagnostics](/maintenance-ops/production-readiness-guide#sdk-diagnostics).
 
@@ -447,44 +447,50 @@ A refund is one `INSERT` into `sales`, with `uuid()` for its ID, `kind = 'refund
 
 ### Upload Through the Existing API
 
-The client SDK calls the connector's `uploadData()` while the upload queue has writes. Each call posts one sale and its lines to the existing endpoint:
+The client SDK calls the mutation uploader while the upload queue has writes. Each call posts one sale and its lines to the existing endpoint:
 
-```kotlin PosConnector.kt
-override suspend fun uploadData(database: PowerSyncDatabase) {
-    // Each transaction is one sale and its lines, sent as one request.
-    val tx = database.getNextCrudTransaction() ?: return
-    val sale = tx.crud.first { it.table == "sales" } // The app never updates or deletes sales, so this entry is the INSERT.
-    val lines = tx.crud.filter { it.table == "sale_lines" }
-    // Network errors, timeouts, and 5xx responses throw before complete(), so the transaction stays queued and the client SDK retries it.
-    try {
-        api.postSale(
-            SaleRequest(
-                id = sale.id, kind = sale["kind"]!!, soldAt = sale["sold_at"], total = sale["total"]!!,
-                originalSaleId = sale["original_sale_id"],
-                lines = lines.map { SaleLine(it.id, it["product_id"]!!, it["qty"]!!.toInt(), it["unit_price"]!!) },
-            ),
-        )
-    } catch (e: ClientRequestException) {
-        // The API client already retried with a new token. Throw, so the client SDK retries later.
-        if (e.response.status == HttpStatusCode.Unauthorized) throw e
-        // Any other 4xx: the backend API will never accept this write. Show it to the cashier, then fall through to complete().
-        // Production: keep rejected writes (a local table, or a dead-letter table on the server) so none is lost silently.
-        // Production: a 4xx without an ApiError body throws here and blocks the queue.
-        rejection.value = "${sale["kind"]!!.replaceFirstChar { it.uppercase() }} not saved. ${e.response.body<ApiError>().error}"
+```kotlin Sync.kt
+/** Uploads each local transaction (a sale or refund, plus its lines) through the existing POST /api/sales. */
+class SaleUploader(private val api: Api) : MutationUploader {
+    // The latest rejected write. The screen collects it and shows it as a banner.
+    val rejection = MutableStateFlow<String?>(null)
+
+    override suspend fun uploadMutations(onDatabase: PowerSyncDatabase) {
+        // Each transaction is one sale and its lines, sent as one request.
+        val tx = onDatabase.getNextCrudTransaction() ?: return
+        val sale = tx.crud.first { it.table == "sales" } // The app never updates or deletes sales, so this entry is the INSERT.
+        val lines = tx.crud.filter { it.table == "sale_lines" }
+        // Network errors, timeouts, and 5xx responses throw before complete(), so the transaction stays queued and the client SDK retries it.
+        try {
+            api.postSale(
+                SaleRequest(
+                    id = sale.id, kind = sale["kind"]!!, soldAt = sale["sold_at"], total = sale["total"]!!,
+                    originalSaleId = sale["original_sale_id"],
+                    lines = lines.map { SaleLine(it.id, it["product_id"]!!, it["qty"]!!.toInt(), it["unit_price"]!!) },
+                ),
+            )
+        } catch (e: ClientRequestException) {
+            // The API client already retried with a new token. Throw, so the client SDK retries later.
+            if (e.response.status == HttpStatusCode.Unauthorized) throw e
+            // Any other 4xx: the backend API will never accept this write. Show it to the cashier, then fall through to complete().
+            // Production: keep rejected writes (a local table, or a dead-letter table on the server) so none is lost silently.
+            // Production: a 4xx without an ApiError body throws here and blocks the queue.
+            rejection.value = "${sale["kind"]!!.replaceFirstChar { it.uppercase() }} not saved. ${e.response.body<ApiError>().error}"
+        }
+        // Removes the transaction from the queue, including a rejected one, so later sales don't wait behind it.
+        // Production: this also removes any entry in the transaction that wasn't sent. Send or reject each one.
+        tx.complete(null)
     }
-    // Removes the transaction from the queue, including a rejected one, so later sales don't wait behind it.
-    // Production: this also removes any entry in the transaction that wasn't sent. Send or reject each one.
-    tx.complete(null)
 }
 
 private operator fun CrudEntry.get(column: String) = opData?.get(column) // opData values are strings
 ```
 
-`uploadData()` sends the money columns as the strings in `opData`, and the backend API parses them as `BigDecimal`. Don't convert them to `Double` in `uploadData()`, because a `Double` can't hold every decimal value exactly.
+The mutation uploader sends the money columns as the strings in `opData`, and the backend API parses them as `BigDecimal`. Don't convert them to `Double` in the mutation uploader, because a `Double` can't hold every decimal value exactly.
 
-`uploadData()` handles each response as the [existing API guide](/handling-writes/write-path/existing-api) describes. On a 401, the API client (`Api.kt`) fetches a new token and tries once more before it throws.
+The mutation uploader handles each response as the [existing API guide](/handling-writes/write-path/existing-api) describes. On a 401, the API client (`Api.kt`) fetches a new token and tries once more before it throws.
 
-The client SDK runs the upload loop from `connect()` and retries uploads that throw, so you don't need a [WorkManager](https://developer.android.com/develop/background-work/background-tasks/persistent) job. Uploads continue while the Service is down, as long as the backend API responds. See [When `uploadData()` is Called](/configuration/app-backend/client-side-integration#when-uploaddata-is-called). For uploads while the app is in the background, see [Background Syncing](/client-sdks/advanced/background-syncing).
+The client SDK runs the upload loop from `connect()` and retries uploads that throw, so you don't need a [WorkManager](https://developer.android.com/develop/background-work/background-tasks/persistent) job. Uploads continue while the Service is down, as long as the backend API responds. See [When `uploadData()` is Called](/configuration/app-backend/client-side-integration#when-uploaddata-is-called) (the docs' name for the mutation uploader). For uploads while the app is in the background, see [Background Syncing](/client-sdks/advanced/background-syncing).
 
 ### Change One Endpoint in the Backend API
 
@@ -553,7 +559,7 @@ Many POS apps block refunds while offline, so allowing them is a choice. If your
 
   - **An ID reused by another device or store**: The repeat check matches the other row, so the endpoint returns 200 and the new write is lost. Check who owns the existing row, and return 400.
   - **The device clock**: `sold_at` comes from the device. Check it against the backend API's clock.
-  - **Rejected writes**: `uploadData()` removes a rejected sale or refund from the queue, and the client SDK removes it from the device at the next sync. Only the banner remains, until the app restarts. Keep rejected writes in a local-only table, or have the backend API record them in a dead-letter table that syncs back.
+  - **Rejected writes**: The mutation uploader removes a rejected sale or refund from the queue, and the client SDK removes it from the device at the next sync. Only the banner remains, until the app restarts. Keep rejected writes in a local-only table, or have the backend API record them in a dead-letter table that syncs back.
 </Warning>
 
 ## Step 6: Back-Office Price Changes Show Without a Refresh
@@ -599,7 +605,7 @@ The example app's [status line](/resources/architecture-guides/offline-first-pos
 The upload queue is in the local SQLite database, so a crash or power loss doesn't lose unsent sales. To check, force-stop the app while offline (`adb shell am force-stop com.example.pos`), then open it again. Queued sales still show in the recent-sales list, and they upload when the device reconnects.
 
 <Warning>
-  When the client SDK connects without a cached token, for example at app start, `fetchCredentials()` calls the backend API's token endpoint. If the backend API is down at that point, the app can't connect to the Service either. Reads from the local SQLite database still work. To keep downloads running through an API outage, store the last token on the device and return it from `fetchCredentials()` until it expires.
+  At app start, the `Api` class has no token in memory, so `resolveCredentials()` calls the backend API's token endpoint. If the backend API is down at that point, the app can't connect to the Service either. Reads from the local SQLite database still work. To keep downloads running through an API outage, store the last token on the device and return it from `resolveCredentials()` until it expires.
 </Warning>
 
 ## Schema Changes
@@ -618,7 +624,7 @@ The usual Android alternative uses [Room](https://developer.android.com/training
 
 |  | Room + WorkManager | PowerSync |
 | --- | --- | --- |
-| Upload path | An outbox table, a WorkManager job, backoff, and a "mark sent" step that you write | The upload queue and the client SDK's retry loop. You write `uploadData()` |
+| Upload path | An outbox table, a WorkManager job, backoff, and a "mark sent" step that you write | The upload queue and the client SDK's retry loop. You write the mutation uploader |
 | Changes made directly in MySQL | Reach devices only if you add triggers or CDC. Polling on `updated_at` can miss rows when commits finish out of order | Streamed from the binlog |
 | Server changes on top of unsynced local writes | Merge code that you write | Not needed: downloads wait for the upload queue |
 | Per-store data | A "changes since" endpoint and a cursor per store | A Sync Stream filtered by a token claim |

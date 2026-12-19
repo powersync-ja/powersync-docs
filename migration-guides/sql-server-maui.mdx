@@ -161,7 +161,7 @@ flowchart LR
 |  | Before | After |
 | --- | --- | --- |
 | Reads | `HttpClient` calls to REST | Watched local SQLite queries. The UI updates live |
-| Writes | `POST` to the backend API, which fails offline | Write to SQLite. Define the `UploadData()` function to `POST` to the backend API. PowerSync automatically adds writes to its [upload queue](/architecture/client-architecture#writing-data-via-sqlite-database-and-upload-queue) and invokes and retries `UploadData()` as needed. |
+| Writes | `POST` to the backend API, which fails offline | Write to SQLite. Your mutation uploader `POST`s to the backend API. PowerSync automatically adds writes to its [upload queue](/architecture/client-architecture#writing-data-via-sqlite-database-and-upload-queue), and calls and retries the mutation uploader as needed. |
 | Dispatch changes | Seen after a refresh | Appear on the device in a few seconds |
 | IDs | Server `NEWSEQUENTIALID()` | Generated on the device (same column type) |
 | Auth | RS256 and JWKS | Unchanged. The PowerSync Service reads the same JWKS |
@@ -210,13 +210,13 @@ Then ask me, in one batch, everything that you can't determine and that affects 
 
 These come from the guide. Treat them as requirements:
 
-- Use version 1.0.1 or later of the `PowerSync.Common` NuGet package, not `PowerSync.Maui`. Schema classes implement `IFromRow<T>`, and the database opens with `MDSQLiteDBOpenFactory`.
+- Use version 1.0.1 or later of the `PowerSync.Common` NuGet package, not `PowerSync.Maui`. Schema classes implement `IFromRow<T>`, and the database opens with `MDSQLiteDBOpenFactory`. Connect with `Connect(endpoint, authenticator, uploader)`, an `IAuthenticator`, and an `IMutationUploader`.
 - SQL Server Agent must be running, or CDC captures nothing without an error. Make the setup script fail if the Agent is stopped.
 - Sync tables, not views. Don't sync computed columns.
 - Generate IDs on the device, in upper case, because SQL Server's `UNIQUEIDENTIFIER` syncs back in upper case. A lower-case local ID syncs back as a second row.
 - Store timestamps in the format that the PowerSync Service sends `DATETIME2` in, so local and synced rows sort the same way.
 - Change each write endpoint to accept the device's ID and return 200 for a repeat of a write it already applied, before it checks business rules. Retries resend writes.
-- In `UploadData()`, classify every response. On a 400, 404, or 409, the write is rejected: remove it from the queue, and tell the user. Keep each rejected write (a local table, or a dead-letter table on the server) so none is lost silently. Refresh the token on a 401, and let everything else propagate so the SDK retries. Never call `Complete()` after a retryable error you swallowed.
+- In your mutation uploader, classify every response. On a 400, 404, or 409, the write is rejected: remove it from the queue, and tell the user. Keep each rejected write (a local table, or a dead-letter table on the server) so none is lost silently. Refresh the token on a 401, and let everything else propagate so the SDK retries. Never call `Complete()` after a retryable error you swallowed.
 - Keep business rules in the backend API. Don't move them to the client.
 
 ## Verify
@@ -469,9 +469,10 @@ public static class AppSchema
 Open the database and call `Connect()` during app init. The pages read local data, so they don't wait for the connection:
 
 ```csharp Database.cs
-public Database(DeliveryConnector connector, ILogger<Database> logger)
+public Database(ApiAuthenticator authenticator, DeliveryUploader uploader, ILogger<Database> logger)
 {
-    _connector = connector;
+    _authenticator = authenticator;
+    _uploader = uploader;
     Db = new PowerSyncDatabase(new PowerSyncDatabaseOptions
     {
         Database = new MDSQLiteDBOpenFactory(new MDSQLiteOpenFactoryOptions
@@ -490,7 +491,8 @@ async Task StartCoreAsync()
 {
     await Db.Init();
     // Connect keeps retrying in the background while the PowerSync Service is unreachable.
-    await Db.Connect(_connector);
+    // AppConfig.PowerSyncUrl is your PowerSync Cloud instance URL, or your self-hosted Service's URL.
+    await Db.Connect(AppConfig.PowerSyncUrl, _authenticator, _uploader);
 }
 ```
 
@@ -502,18 +504,16 @@ public App(Database database)
 }
 ```
 
-The connector's `FetchCredentials()` gets a token from the backend API's existing token endpoint. The PowerSync Service checks the token against the same JWKS as the backend API:
+`ResolveCredentials()` returns the backend API's own token, from its existing token endpoint. The PowerSync Service checks the token against the same JWKS as the backend API. The client SDK doesn't cache the token, so `ApiClient` does. See [When `resolveCredentials()` is Called](/configuration/app-backend/client-side-integration#when-resolvecredentials-is-called).
 
-```csharp DeliveryConnector.cs
-public class DeliveryConnector(ApiClient api) : IPowerSyncBackendConnector
+```csharp Sync.cs
+public class ApiAuthenticator(ApiClient api) : IAuthenticator
 {
-    public async Task<PowerSyncCredentials?> FetchCredentials()
-    {
-        var token = await api.FetchTokenAsync();
-        return new PowerSyncCredentials(AppConfig.PowerSyncUrl, token.Token, token.ExpiresAt);
-    }
+    /// Cached in ApiClient: calls the backend API on first use and after InvalidateCredentials().
+    public Task<string> ResolveCredentials() => api.TokenAsync();
 
-    // UploadData: see Step 5
+    /// The client SDK calls this when the PowerSync Service rejects the token, for example after it expires.
+    public void InvalidateCredentials() => api.ClearToken();
 }
 ```
 
@@ -583,10 +583,11 @@ The device generates the delivery's ID with `Guid.NewGuid()`, in upper case. Bec
 
 ### Upload Through the Existing API
 
-The PowerSync client SDK automatically places writes into its [upload queue](/architecture/client-architecture#writing-data-via-sqlite-database-and-upload-queue), and calls the connector's `UploadData()`, which posts the delivery to the existing API endpoint.
+The PowerSync client SDK automatically places writes into its [upload queue](/architecture/client-architecture#writing-data-via-sqlite-database-and-upload-queue), and calls your mutation uploader, which posts the delivery to the existing API endpoint.
 
-```csharp DeliveryConnector.cs
-public async Task UploadData(IPowerSyncDatabase database)
+```csharp Sync.cs
+// In DeliveryUploader, which implements IMutationUploader.
+public async Task UploadMutations(IPowerSyncDatabase database)
 {
     var transaction = await database.GetNextCrudTransaction();
     if (transaction is null)
@@ -630,7 +631,7 @@ async Task UploadDeliveryAsync(IPowerSyncDatabase database, CrudEntry op)
 static string? Text(CrudEntry op, string column) => op.OpData?.GetValueOrDefault(column)?.ToString();
 ```
 
-`UploadData()` handles each response as the [existing API guide](/handling-writes/write-path/existing-api) describes:
+The mutation uploader handles each response as the [existing API guide](/handling-writes/write-path/existing-api) describes:
 
 - **2xx**: applied.
 - **400, 404, and 409**: rejected, removed from the queue, and shown to the driver.
@@ -735,7 +736,7 @@ To test offline behavior, cut the simulator's network, for example with the **10
 </Columns>
 
 <Warning>
-  The PowerSync client SDK calls `FetchCredentials()` on every connect, and in this example that calls your backend API's token endpoint. If your backend API is down, the app can't connect to the PowerSync Service either. Reads still work, because they're local. To keep sync running through an API outage, cache the token on the device and return it from `FetchCredentials()` until it expires.
+  At app start, `ApiClient` has no token in memory, so `ResolveCredentials()` calls your backend API's token endpoint. If your backend API is down at that point, the app can't connect to the PowerSync Service either. Reads still work, because they're local. To keep sync running through an API outage, store the last token on the device and return it from `ResolveCredentials()` until it expires.
 </Warning>
 
 ## Schema Changes

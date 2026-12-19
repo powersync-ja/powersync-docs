@@ -1,0 +1,41 @@
+Use `rusqlite` with the SQLite build your app uses for PowerSync. Open the PowerSync pool after the temporary connection closes.
+
+```rust
+use std::{error::Error, io, path::Path};
+use powersync::{ConnectionPool, PowerSyncDatabase, env::PowerSyncEnvironment};
+use rusqlite::Connection;
+
+fn set_page_size(path: &Path) -> Result<(), Box<dyn Error>> {
+    let conn = Connection::open(path)?;
+    let page_size = || conn.pragma_query_value(None, "page_size", |row| row.get::<_, i64>(0));
+    if page_size()? == 16_384 {
+        return Ok(());
+    }
+
+    let mode: String = conn.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+    if mode == "wal" {
+        let mode: String =
+            conn.query_row("PRAGMA journal_mode = DELETE", [], |row| row.get(0))?;
+        if mode != "delete" {
+            return Err(io::Error::other("Could not switch SQLite out of WAL mode.").into());
+        }
+    }
+
+    conn.execute_batch("PRAGMA page_size = 16384; VACUUM;")?;
+    if page_size()? != 16_384 {
+        return Err(io::Error::other("SQLite did not adopt 16 KiB pages.").into());
+    }
+    Ok(())
+}
+
+let path = Path::new("powersync.sqlite");
+PowerSyncEnvironment::powersync_auto_extension()?;
+set_page_size(path)?;
+let pool = ConnectionPool::open(path)?;
+let env = PowerSyncEnvironment::custom(
+    reqwest::Client::new(),
+    pool,
+    PowerSyncEnvironment::tokio(),
+);
+let db = PowerSyncDatabase::new(env, schema);
+```

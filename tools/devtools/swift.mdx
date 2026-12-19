@@ -1,0 +1,175 @@
+---
+title: "PowerSync DevTools for Swift"
+description: "Serve PowerSync DevTools from your iOS or macOS app and open it in a browser on your Mac."
+sidebarTitle: "Swift"
+---
+
+Xcode has no DevTools panel that PowerSync can add to. Thus, your app serves DevTools itself. A small server in your app listens on the loopback address of the device, and you open DevTools in a browser on your Mac.
+
+The server is part of debug builds only. In a release build, the server is not compiled into your app.
+
+{/* TODO: set the first SDK version that includes PowerSyncDevTools. */}
+
+## Requirements
+
+- PowerSync Swift SDK X.Y.Z or later.
+- An app on the iOS simulator, a macOS app, or an app on an iPhone or iPad that is connected to your Mac with a USB cable. For a physical device, read [Physical Devices](#physical-devices). DevTools are not available on watchOS, and are not tested on tvOS.
+- Internet access on your Mac. The DevTools page loads its code from the PowerSync website.
+
+## Set Up DevTools
+
+<Steps>
+  <Step title="Add the library">
+    The library that you add depends on the PowerSync product that your app uses:
+
+    | Your app uses | Add |
+    | --- | --- |
+    | `PowerSync` | The `PowerSyncDevTools` product. |
+    | `PowerSyncDynamic` | Nothing. `PowerSyncDynamic` includes `PowerSyncDevTools`. |
+
+    In Xcode, add `PowerSyncDevTools` to your app target in **General** > **Frameworks, Libraries, and Embedded Content**. In a `Package.swift` file, add it to the dependencies of your target:
+
+    ```swift
+    .product(name: "PowerSyncDevTools", package: "powersync-swift")
+    ```
+
+    <Warning>
+      Do not add `PowerSyncDevTools` if your app uses `PowerSyncDynamic`. Your app then contains two copies of the SDK, and DevTools cannot find your database.
+    </Warning>
+  </Step>
+  <Step title="Start DevTools">
+    After you create the database, call `PowerSyncDevTools.start(database:)`. Keep the returned object for as long as you want DevTools to run.
+
+    ```swift
+    import PowerSync
+    import PowerSyncDevTools
+    
+    let db = PowerSyncDatabase(schema: AppSchema, dbFilename: "app.sqlite")
+    let devTools = try await PowerSyncDevTools.start(database: db)
+    ```
+
+    You do not need an `#if DEBUG` check. In a release build, `start` does nothing and returns `nil`.
+  </Step>
+  <Step title="Optional: Enable diagnostics when you connect">
+    To show the total number of operations for each bucket in the **Buckets** tab, set `diagnostics` to `true` when you connect:
+
+    ```swift
+    var options = ConnectOptions()
+    options.diagnostics = true
+    try await db.connect(connector: connector, options: options)
+    ```
+  </Step>
+  <Step title="Open the link">
+    Run your app. The Xcode console shows a link:
+
+    ```text
+    PowerSync DevTools: http://127.0.0.1:52811/#token=3f9c…
+    ```
+
+    Open the link in a browser on your Mac. Safari, Chrome, and Firefox work. By default, the port and the token change each time that your app starts, so open the new link after each start.
+  </Step>
+</Steps>
+
+<Frame caption="PowerSync DevTools in a browser on the Mac, for the Swift demo app on the iOS simulator.">
+  ![The Swift demo app on the iPhone simulator next to a browser that shows PowerSync DevTools on the Sync Status tab](/images/tools/devtools-swift.png)
+</Frame>
+
+To learn what each tab shows, read [Using DevTools](/tools/devtools/using-devtools).
+
+## Options
+
+Pass options to `start`: `PowerSyncDevTools.start(database: db, port: 4723)`.
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `port` | `0`, a random free port | The port that DevTools listens on. Set a fixed port to keep the same address for an agent or for port forwarding. |
+| `token` | A random token | The token that each request must send. Set a fixed token so that a coding agent's configuration keeps working after your app starts again. By default, the token changes each time that your app starts. Use at least 16 letters and digits. |
+| `pageBaseURL` | The PowerSync website | The address that the DevTools page loads its code from. Change it only to test a different build of the page. |
+
+## Return Value
+
+`start` returns a `PowerSyncDevTools` object, or `nil` in a release build. The object has these properties:
+
+| Property | Description |
+| --- | --- |
+| `url` | The link to open, with the token. |
+| `mcpURL` | The address of the MCP endpoint for coding agents. |
+| `token` | The token that each request must send. |
+
+To stop the server, call `stop()`. The server also stops when your app releases the object.
+
+## Agent Tools
+
+The server also serves the [agent tools](/tools/devtools/agent-tools) as an MCP endpoint. The Xcode console shows the endpoint and the token:
+
+```text
+PowerSync DevTools MCP: http://127.0.0.1:52811/__mcp (header Authorization: Bearer 3f9c…)
+```
+
+Each request must send the token in the `Authorization` header. For example, to add the endpoint to Claude Code:
+
+```bash
+claude mcp add --transport http powersync-devtools http://127.0.0.1:4723/__mcp --header "Authorization: Bearer <token>"
+```
+
+By default, the port and the token change each time that your app starts. To keep the agent configuration working, set a fixed `port` and a fixed `token`. Keep the token out of your source code. For example, set an environment variable in your Xcode scheme (**Product** > **Scheme** > **Edit Scheme** > **Run** > **Arguments**) and read it in your app:
+
+```swift
+let devTools = try await PowerSyncDevTools.start(
+    database: db,
+    port: 4723,
+    token: ProcessInfo.processInfo.environment["POWERSYNC_DEVTOOLS_TOKEN"]
+)
+```
+
+If the variable is not set, `token` is `nil` and DevTools uses a random token.
+
+The Swift endpoint is different from the [MCP endpoint](/tools/devtools/agent-tools#mcp-endpoint) of the JavaScript hosts:
+
+- The tools take named arguments: `powersync_query` takes `sql` and `params`, and `powersync_action` takes `action` and `args`.
+- There is no `powersync_sources` tool. The endpoint serves one database.
+- `powersync_info` returns the user ID, not the JWT.
+
+## Physical Devices
+
+On an iPhone or iPad, DevTools listens on the loopback address of the device. Your Mac cannot reach this address directly. Use `iproxy` to forward a port on your Mac to the device over a USB cable.
+
+<Steps>
+  <Step title="Install iproxy">
+    `iproxy` is part of `libimobiledevice`:
+
+    ```bash
+    brew install libimobiledevice
+    ```
+  </Step>
+  <Step title="Set a fixed port">
+    Pass a fixed `port` to `start`, so that the forwarded port stays the same each time that your app starts:
+
+    ```swift
+    let devTools = try await PowerSyncDevTools.start(database: db, port: 4723)
+    ```
+  </Step>
+  <Step title="Connect the device with a USB cable">
+    Connect the device to your Mac with a USB cable, and unlock it. If the device asks whether to trust your Mac, tap **Trust**.
+
+    `iproxy` forwards over USB only. If Xcode connects to the device over Wi-Fi, connect the cable as well.
+  </Step>
+  <Step title="Forward the port">
+    Run your app on the device. Then run `iproxy` on your Mac, and keep it running:
+
+    ```bash
+    iproxy 4723:4723
+    ```
+  </Step>
+  <Step title="Open the link">
+    Open the link from the Xcode console in a browser on your Mac. The link uses `127.0.0.1`, which `iproxy` forwards to the device.
+  </Step>
+</Steps>
+
+## Troubleshooting
+
+**The page shows "PowerSync DevTools could not load its page".** Your Mac cannot reach the PowerSync website. Check your internet connection.
+
+**The browser cannot connect to a physical device.** Make sure that `iproxy` is running, that it uses the same port as your app, and that the device is connected with a USB cable. To list the devices that `iproxy` can use, run `idevice_id -l`. If the list is empty, connect the cable, unlock the device, and tap **Trust**.
+
+**Requests fail with "Missing or wrong DevTools token".** Your app started again, so the token changed. Open the new link from the Xcode console, or set a fixed [`token`](#options).

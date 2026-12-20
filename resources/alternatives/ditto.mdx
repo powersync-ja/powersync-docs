@@ -19,6 +19,10 @@ sidebarTitle: "PowerSync vs Ditto"
   https://docs.ditto.live/cloud/cdc
   https://docs.ditto.live/ditto-server/operator/operator-quickstart
   https://docs.ditto.live/edge-server/overview
+  Peer-to-peer considerations: every point in the blog's "Annexure: P2P complexities" was rechecked on 2026-12-20. Points dropped because current Ditto docs no longer support them:
+  Wi-Fi "client isolation" must be off (no longer mentioned), iOS multicast entitlement (install guides list only NSLocalNetworkUsageDescription and NSBonjourServices),
+  prioritizing Bluetooth connections to payment readers on iOS (no longer mentioned), deeply nested maps are slow (data-modeling now says nesting has no special performance penalty),
+  legacy HTTP API tombstones can't be removed (replaced by DQL DELETE with tombstone reaping).
   Ditto's docs disagree with each other in two places: dql/mongodb-aggregation-comparison still says DQL has no joins (dql/select documents them),
   and security/cloud-authentication mentions DQL query-based permissions while security/data-authorization says permissions must use legacy query syntax. */}
 
@@ -56,12 +60,56 @@ PowerSync uses a client-server architecture. The PowerSync Service streams chang
 
 If devices must share data where no internet connection is available, for example a crew of tablets on an aircraft or at a remote site, Ditto's mesh supports that use case and PowerSync does not.
 
-A mesh also adds concerns that a client-server app does not have. Ditto's documentation covers these, including:
+### Peer-to-Peer Considerations
 
-- **Trust between peers:** A device can accept data relayed by another device only for documents that the relaying device has permission to write. Data that must travel peer-to-peer needs matching write permissions on those devices, or the app must sign the payloads itself.
-- **Data on the server:** A change made on a device may not have reached Ditto Server yet, so a query to the server's HTTP API might not include it.
-- **Deletes and storage:** Ditto recommends a soft-delete pattern and `EVICT` to remove documents from a device. Before an eviction, the app must cancel subscriptions that match the evicted documents. Otherwise, the documents sync back. A hard `DELETE` leaves tombstones, and a document that one peer deletes while another peer updates it can end up with only the updated fields.
-- **Network and device resources:** Mesh sync uses more bandwidth than a client-server model, and more connections use more CPU and battery. Bluetooth LE has low bandwidth and supports few concurrent connections. Local network and Bluetooth sync also depend on the user granting OS permissions and on the network configuration.
+A mesh adds concerns that a client-server app does not have. This section summarizes the ones that Ditto's documentation describes.
+
+#### Reading Data on Ditto Server
+
+A change made on a device reaches Ditto Server only after it travels through the mesh, possibly across several devices. To read a specific change through the server's HTTP API, pass its transaction ID. The server returns an error if it does not have that change yet. See [HTTP API transaction IDs](https://docs.ditto.live/cloud/http-api/auth-and-params#transaction-ids).
+
+#### Deleting Data
+
+See [Deleting Data](https://docs.ditto.live/sdk/latest/crud/delete) and [Device Storage Management](https://docs.ditto.live/sdk/latest/sync/device-storage-management).
+
+- Ditto recommends soft deletes: the app marks a document as deleted, then evicts it from devices to free space.
+- `EVICT` removes a document only from the local device. Copies on other peers remain. If an active subscription matches the document, it syncs back. Cancel the affected subscriptions before you evict, and start them again after.
+- Ditto recommends running time-based eviction through Ditto Server, so that documents reach the server before devices evict them. Eviction that runs only on devices is safe only if no device stays offline longer than the eviction interval. Otherwise, a document that exists on no other peer is lost.
+- `DELETE` creates tombstones and needs SDK 4.10.1 or later on devices. Every device must connect and sync within the tombstone retention period: 7 days on devices and 30 days on Ditto Cloud by default. A device that stays offline longer can bring deleted documents back.
+- To delete documents permanently on Ditto Server, send a DQL `DELETE` through the HTTP API. Ditto recommends batches of 30,000 documents or fewer, because larger deletes can slow sync for connected devices.
+- If one peer deletes a document while another peer updates it, the CRDT merge keeps the document. The updated fields keep their new values, and all other fields become null. Ditto calls these **husked documents**.
+
+#### Security
+
+See [Data Authorization](https://docs.ditto.live/sdk/latest/security/data-authorization).
+
+- Permission queries can use only the document's `_id` field. To control access by another field, include that field in a compound `_id`, which cannot change after the document is created.
+- A device accepts data relayed by another device only for documents that the relaying device may write. Data that travels peer-to-peer needs matching write permissions on those devices. If data integrity is at risk, the app must sign the data itself.
+- You can relax permissions in Ditto and enforce access in your app code instead. The trade-off is that a device can then hold data its user is not allowed to see, and someone with access to the device might extract it.
+- With the MongoDB Connector, the fields mapped into a Ditto `_id` must always be present and must never change. Otherwise, sync can create duplicate documents or fail. See [ID mapping](https://docs.ditto.live/cloud/mongodb-connector#id-mapping-between-systems).
+
+#### Storage, Memory, and Sync Performance
+
+- Subscribe each device only to the data it needs. Narrow subscriptions reduce bandwidth, storage, and CPU use on every device in the mesh. See [Sync Handling](https://docs.ditto.live/best-practices/sync-handling).
+- Evict data on a schedule to limit storage on devices. Eviction triggers a full resync with every connected peer, so Ditto recommends evicting no more than once a day, at quiet times such as at night.
+- Stop every live query and cancel every subscription when your app no longer needs it. Otherwise, they accumulate and memory use grows. In C++ and Rust, dropping a subscription handle does not cancel the subscription.
+- Large documents and verbose logging can slow sync over the network. See [Network Deployment](https://docs.ditto.live/sdk/latest/deployment/network-deployment#managing-client-load-and-network-congestion).
+- If sync slows down or stops over time, Ditto's [troubleshooting guide](https://docs.ditto.live/sdk/latest/deployment/troubleshooting#synchronization-seems-slow-or-comes-to-a-halt-over-time) recommends a fixed number of live queries, no `LIMIT` or `ORDER BY` on fields that change in subscriptions, daily eviction, less logging, and a smaller local database.
+- Peer metadata is sent with each new connection, so keep it small, especially over Bluetooth LE. Metadata larger than 128 KB fails with an error. See [Mesh Presence](https://docs.ditto.live/sdk/latest/sync/using-mesh-presence).
+
+#### Bandwidth, Battery, and CPU
+
+- Bluetooth LE syncs at about 20 kB per second. Older devices that use Bluetooth LE GATT mode are slower. You can turn individual transports on or off. See [Customizing Transport Configurations](https://docs.ditto.live/sdk/latest/sync/customizing-transport-configurations).
+- A mesh uses more bandwidth than a hub-and-spoke model. On Wi-Fi, Ditto notes that LAN issues can degrade performance in meshes of more than about 30 devices. See [Wireless Infrastructure](https://docs.ditto.live/sdk/latest/deployment/network-deployment#wireless-infrastructure).
+- Each LAN connection uses CPU time and radio energy. A Bluetooth LE device supports only a few connections at the same time, and each connection can take several seconds to start. See [Mesh Networking](https://docs.ditto.live/key-concepts/mesh-networking).
+- Redundant Bluetooth LE connections can slow sync in meshes of about 65 to 100 devices or more. Ditto provides a setting to avoid them. See [Managing Redundant Bluetooth LE Connections](https://docs.ditto.live/sdk/latest/sync/managing-redundant-bluetooth-le-connections).
+
+#### Device Permissions and Network Setup
+
+- Bluetooth and local network sync need OS permissions that the user must grant. On iOS, the app declares them in `Info.plist` and the user accepts a prompt. On Android, the app declares them in its manifest and requests them at runtime.
+- On a LAN, each device listens on a TCP port and advertises it with mDNS. The network must forward multicast traffic, and subnets or VLANs can prevent devices from finding each other. The port is random by default. You can set a fixed port for firewall rules. See [Network Deployment](https://docs.ditto.live/sdk/latest/deployment/network-deployment).
+- Peer-to-peer Wi-Fi works only between devices of the same platform: AWDL connects Apple devices, and Wi-Fi Aware connects Android devices. iOS and Android devices sync with each other over Bluetooth LE or a shared LAN.
+- Web browsers cannot use peer-to-peer transports.
 
 ## Client Data Model and Queries
 
@@ -116,7 +164,7 @@ See [Types](/sync/types) for how PowerSync maps MongoDB types to SQLite.
 
 In PowerSync, you define [Sync Streams](/sync/streams/overview) on the server with SQL-like queries. Clients subscribe to streams and can pass parameters, such as a project ID. Stream queries can use claims from the client's JWT, such as the user ID, and can filter on any column. The same queries control what each user can read. Your backend authorizes writes when it receives them.
 
-In Ditto, each device declares subscription queries that select the documents to sync. Your app must keep a reference to each subscription for as long as it needs the data. Permissions come from your authentication webhook, which returns read and write permission queries for each user. These queries can use only the document's `_id` field. To control access by another field, such as a location ID, you must include that field in a compound `_id`, which can't change after the document is created.
+In Ditto, each device declares subscription queries that select the documents to sync. Your app must keep a reference to each subscription for as long as it needs the data. Permissions come from your authentication webhook, which returns read and write permission queries for each user. These queries can use only the document's `_id` field. See [Security](#security) for the consequences.
 
 ## Authentication
 
@@ -128,7 +176,7 @@ Ditto's production mode sends the client's token through Ditto Server to an auth
 
 PowerSync gives clients [causal+ consistency](/architecture/consistency). A client applies synced changes only when it has a complete checkpoint, so it never shows part of a server transaction.
 
-Ditto guarantees causal consistency for documents in the same database, when the changes match subscriptions at the same priority. If a device subscribes to only some of the documents in a transaction, it receives only those documents.
+Ditto guarantees causal consistency for documents in the same database, when the changes match subscriptions at the same priority. If a device subscribes to only some of the documents in a transaction, it receives only those documents, and it passes on only those documents to devices that sync through it.
 
 ## Hosting and Open Source
 

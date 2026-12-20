@@ -23,6 +23,7 @@ sidebarTitle: "PowerSync vs Ditto"
   Wi-Fi "client isolation" must be off (no longer mentioned), iOS multicast entitlement (install guides list only NSLocalNetworkUsageDescription and NSBonjourServices),
   prioritizing Bluetooth connections to payment readers on iOS (no longer mentioned), deeply nested maps are slow (data-modeling now says nesting has no special performance penalty),
   legacy HTTP API tombstones can't be removed (replaced by DQL DELETE with tombstone reaping).
+  Points added on 2026-12-20 that the blog did not cover: tombstone retention, sync scopes, subscription churn, subscription priority, device clocks, background sync, Wi-Fi Aware chipsets, iOS stale mDNS records, BlueZ version.
   Ditto's docs disagree with each other in two places: dql/mongodb-aggregation-comparison still says DQL has no joins (dql/select documents them),
   and security/cloud-authentication mentions DQL query-based permissions while security/data-authorization says permissions must use legacy query syntax. */}
 
@@ -87,15 +88,22 @@ See [Data Authorization](https://docs.ditto.live/sdk/latest/security/data-author
 - A device accepts data relayed by another device only for documents that the relaying device may write. Data that travels peer-to-peer needs matching write permissions on those devices. If data integrity is at risk, the app must sign the data itself.
 - You can relax permissions in Ditto and enforce access in your app code instead. The trade-off is that a device can then hold data its user is not allowed to see, and someone with access to the device might extract it.
 - With the MongoDB Connector, the fields mapped into a Ditto `_id` must always be present and must never change. Otherwise, sync can create duplicate documents or fail. See [ID mapping](https://docs.ditto.live/cloud/mongodb-connector#id-mapping-between-systems).
+- From SDK 4.10, sync scopes set whether a collection syncs with Ditto Server, with other devices, with both, or with neither. A scope applies to a whole collection, not to selected documents. See [Sync Scopes](https://docs.ditto.live/sdk/latest/sync/sync-scopes).
 
 #### Storage, Memory, and Sync Performance
 
 - Subscribe each device only to the data it needs. Narrow subscriptions reduce bandwidth, storage, and CPU use on every device in the mesh. See [Sync Handling](https://docs.ditto.live/best-practices/sync-handling).
+- Keep subscriptions stable. When a device adds, changes, or cancels a subscription, peers across the mesh re-evaluate what to send it, which slows sync. Ditto recommends changing subscriptions no more often than about every 15 minutes. Complex subscription queries can also overload Ditto Server, which then returns `503` errors.
+- From SDK 5.3, you can give subscriptions a priority for links with low bandwidth. A steady stream of higher-priority changes can delay lower-priority data indefinitely. See [Subscription Priority](https://docs.ditto.live/sdk/latest/sync/subscription-priority).
 - Evict data on a schedule to limit storage on devices. Eviction triggers a full resync with every connected peer, so Ditto recommends evicting no more than once a day, at quiet times such as at night.
 - Stop every live query and cancel every subscription when your app no longer needs it. Otherwise, they accumulate and memory use grows. In C++ and Rust, dropping a subscription handle does not cancel the subscription.
 - Large documents and verbose logging can slow sync over the network. See [Network Deployment](https://docs.ditto.live/sdk/latest/deployment/network-deployment#managing-client-load-and-network-congestion).
 - If sync slows down or stops over time, Ditto's [troubleshooting guide](https://docs.ditto.live/sdk/latest/deployment/troubleshooting#synchronization-seems-slow-or-comes-to-a-halt-over-time) recommends a fixed number of live queries, no `LIMIT` or `ORDER BY` on fields that change in subscriptions, daily eviction, less logging, and a smaller local database.
 - Peer metadata is sent with each new connection, so keep it small, especially over Bluetooth LE. Metadata larger than 128 KB fails with an error. See [Mesh Presence](https://docs.ditto.live/sdk/latest/sync/using-mesh-presence).
+
+#### Device Clocks
+
+Each device sets timestamps from its own clock, so timestamps from different devices can disagree, even for events that happen at the same time. Ditto notes that Android clocks can be several seconds off. Store timestamps explicitly in documents, as ISO-8601 strings. See [Timestamps](https://docs.ditto.live/best-practices/timestamps).
 
 #### Bandwidth, Battery, and CPU
 
@@ -104,12 +112,16 @@ See [Data Authorization](https://docs.ditto.live/sdk/latest/security/data-author
 - Each LAN connection uses CPU time and radio energy. A Bluetooth LE device supports only a few connections at the same time, and each connection can take several seconds to start. See [Mesh Networking](https://docs.ditto.live/key-concepts/mesh-networking).
 - Redundant Bluetooth LE connections can slow sync in meshes of about 65 to 100 devices or more. Ditto provides a setting to avoid them. See [Managing Redundant Bluetooth LE Connections](https://docs.ditto.live/sdk/latest/sync/managing-redundant-bluetooth-le-connections).
 
-#### Device Permissions and Network Setup
+#### Platform and Network Setup
 
 - Bluetooth and local network sync need OS permissions that the user must grant. On iOS, the app declares them in `Info.plist` and the user accepts a prompt. On Android, the app declares them in its manifest and requests them at runtime.
 - On a LAN, each device listens on a TCP port and advertises it with mDNS. The network must forward multicast traffic, and subnets or VLANs can prevent devices from finding each other. The port is random by default. You can set a fixed port for firewall rules. See [Network Deployment](https://docs.ditto.live/sdk/latest/deployment/network-deployment).
 - Peer-to-peer Wi-Fi works only between devices of the same platform: AWDL connects Apple devices, and Wi-Fi Aware connects Android devices. iOS and Android devices sync with each other over Bluetooth LE or a shared LAN.
 - Web browsers cannot use peer-to-peer transports.
+- Background sync is limited. On iOS, it is best-effort and needs Bluetooth LE background modes. On Android, sync stops in the background unless the app declares Ditto's foreground service. See the [Ditto FAQ](https://docs.ditto.live/home/faq).
+- Wi-Fi Aware depends on the Android device's Wi-Fi chipset. On chipsets with one radio that switches between channels, Wi-Fi Aware is unreliable and a common cause of devices that lose contact with the rest of the mesh. See [Wi-Fi Aware Chipset Considerations](https://docs.ditto.live/sdk/latest/deployment/wifi-aware-chipset-considerations).
+- On iOS, a device that disconnects abruptly can leave stale mDNS records. Other peers then repeatedly try to connect to those addresses, which can crash iOS devices with little memory. See [Troubleshooting](https://docs.ditto.live/sdk/latest/deployment/troubleshooting#ios-mdns-stale-record-accumulation).
+- Bluetooth LE sync on Linux needs BlueZ 5.66 or later. Ubuntu 22.04 and earlier ship an older version. See [Bluetooth on Linux](https://docs.ditto.live/sdk/latest/deployment/bluetooth-on-linux).
 
 ## Client Data Model and Queries
 

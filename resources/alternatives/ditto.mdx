@@ -1,0 +1,146 @@
+---
+title: "PowerSync vs Ditto"
+description: "A side-by-side look at PowerSync and Ditto: sync architecture, the client data model, backend database integration, permissions, and hosting."
+sidebarTitle: "PowerSync vs Ditto"
+---
+
+{/* Based on the blog post "Ditto vs PowerSync" (powersync.com/blog/ditto-vs-powersync), which describes Ditto as of January 2025.
+  Ditto claims rechecked against docs.ditto.live and ditto.com on 2026-12-20 (Ditto SDK v5). Key sources:
+  https://docs.ditto.live/home/about-ditto
+  https://docs.ditto.live/key-concepts/mesh-networking
+  https://docs.ditto.live/key-concepts/syncing-data
+  https://docs.ditto.live/dql/select
+  https://docs.ditto.live/sdk/latest/crud/transactions
+  https://docs.ditto.live/sdk/latest/crud/delete
+  https://docs.ditto.live/sdk/latest/security/encryption-at-rest
+  https://docs.ditto.live/sdk/latest/security/data-authorization
+  https://docs.ditto.live/sdk/latest/security/cloud-authentication
+  https://docs.ditto.live/cloud/mongodb-connector
+  https://docs.ditto.live/cloud/cdc
+  https://docs.ditto.live/ditto-server/operator/operator-quickstart
+  https://docs.ditto.live/edge-server/overview
+  Ditto's docs disagree with each other in two places: dql/mongodb-aggregation-comparison still says DQL has no joins (dql/select documents them),
+  and security/cloud-authentication mentions DQL query-based permissions while security/data-authorization says permissions must use legacy query syntax. */}
+
+[Ditto](https://www.ditto.com/) is a database with built-in sync. Its SDKs store data on each device, and devices sync with each other directly over Bluetooth LE, Wi-Fi, and LAN, as well as through a cloud or on-premises Ditto Server (also called the Big Peer). Ditto merges changes with conflict-free replicated data types (CRDTs).
+
+[PowerSync](/intro/powersync-overview) is a sync layer between your existing backend database and a SQLite database inside your app. The app reads and writes the local SQLite database, so it responds instantly and keeps working without a network connection. The PowerSync Service syncs data from your backend database to clients, and your backend applies client changes to that database.
+
+Both products can replace MongoDB Atlas Device Sync, which MongoDB has [discontinued](https://www.mongodb.com/docs/atlas/app-services/sync/device-sync-deprecation/). See [Migrating from Atlas Device Sync](/migration-guides/atlas-device-sync) for the PowerSync path.
+
+<Note>
+  The PowerSync team wrote this comparison from Ditto's public documentation as of December 2026 (Ditto SDK v5). Ditto changes often, and several of the Ditto features below are version-gated or in preview. If you find an error, [contact us](/resources/contact-us).
+</Note>
+
+## At a Glance
+
+|  | **PowerSync** | **Ditto** |
+| --- | --- | --- |
+| Sync topology | Client-server. Clients sync through the PowerSync Service. | Peer-to-peer mesh between devices, plus sync through Ditto Server. Web apps sync only through Ditto Server. |
+| What it is | A sync layer for your existing backend database | A database with its own storage on devices and on Ditto Server |
+| Source of truth | Your backend database | Ditto Server, or the mesh of peers when no server is used |
+| Client data model | SQLite tables, queried with SQLite SQL | JSON-like documents, queried with Ditto Query Language (DQL) |
+| Conflict handling | Your backend applies each change and decides how to handle conflicts. | CRDT merge rules per data type, such as last-write-wins for `REGISTER` fields |
+| Choosing what syncs | [Sync Streams](/sync/streams/overview) defined on the server. Clients subscribe with parameters. | Subscription queries declared on each device |
+| Read permissions | Sync Streams, using claims from your auth provider's JWT | Permission queries returned by your authentication webhook, on the document `_id` only |
+| Backend databases | Postgres, MongoDB, MySQL, SQL Server, Azure DocumentDB, and Convex | MongoDB through the MongoDB Connector. Kafka change data capture (CDC) for outbound changes. |
+| Client SDKs | JavaScript (web, React Native, Node.js, Capacitor, Tauri), Dart/Flutter, Kotlin, Swift, .NET, and Rust | Swift, Kotlin, Flutter, React Native, JavaScript (web, Node.js, Electron), Java, C#, C++, and Rust. Python and Go are in preview. |
+| Self-hosting | Yes. The [Open Edition](/intro/self-hosting) is free, and an Enterprise Self-Hosted Edition is available. | Ditto Server on self-managed Kubernetes with the Ditto Operator (private preview). Ditto Edge Server (preview). |
+| Open source | Client SDKs and the PowerSync Service (Apache 2.0) | No. SDKs ship as binaries under a proprietary license. |
+
+## Peer-to-Peer vs Client-Server
+
+Ditto's main difference is peer-to-peer sync. Devices that run the Ditto SDK find each other over Bluetooth LE, LAN, and peer-to-peer Wi-Fi, and sync without an internet connection. Changes can travel across several devices to reach a peer. Web browsers can't use these transports, so a web app syncs only through Ditto Server over WebSockets.
+
+PowerSync uses a client-server architecture. The PowerSync Service streams changes from your backend database to clients, and clients upload their changes through your backend. Apps keep reading and writing their local database while offline, but two PowerSync clients can't sync with each other directly. Their changes reach each other after both clients reconnect to the Service.
+
+If devices must share data where no internet connection is available, for example a crew of tablets on an aircraft or at a remote site, Ditto's mesh supports that use case and PowerSync does not.
+
+A mesh also adds concerns that a client-server app does not have. Ditto's documentation covers these, including:
+
+- **Trust between peers:** A device can accept data relayed by another device only for documents that the relaying device has permission to write. Data that must travel peer-to-peer needs matching write permissions on those devices, or the app must sign the payloads itself.
+- **Data on the server:** A change made on a device may not have reached Ditto Server yet, so a query to the server's HTTP API might not include it.
+- **Deletes and storage:** Ditto recommends a soft-delete pattern and `EVICT` to remove documents from a device. Before an eviction, the app must cancel subscriptions that match the evicted documents. Otherwise, the documents sync back. A hard `DELETE` leaves tombstones, and a document that one peer deletes while another peer updates it can end up with only the updated fields.
+- **Network and device resources:** Mesh sync uses more bandwidth than a client-server model, and more connections use more CPU and battery. Bluetooth LE has low bandwidth and supports few concurrent connections. Local network and Bluetooth sync also depend on the user granting OS permissions and on the network configuration.
+
+## Client Data Model and Queries
+
+PowerSync stores synced data in SQLite. Your app queries it with SQLite SQL, including joins, aggregates, indexes, transactions, and JSON functions. You can also use [ORMs](/client-sdks/orms/overview) and other SQLite tools. PowerSync syncs rows as schemaless JSON and applies your client-side schema with SQLite views, so a schema change on the client normally needs no data migration. This also lets the same client model work with SQL and document databases, such as Postgres and MongoDB.
+
+Ditto stores JSON-like documents in collections, and your app queries them with Ditto Query Language (DQL). Recent Ditto versions added features that earlier versions lacked:
+
+- Aggregates such as `COUNT` and `SUM`, with `GROUP BY` and `HAVING`.
+- `INNER`, `LEFT OUTER`, and `RIGHT OUTER` joins in SDK 5.1 and later. Joins work only in local queries, not in subscriptions or on Ditto Server.
+- Transactions across collections, from SDK 4.11.
+
+For encryption at rest, PowerSync supports SQLCipher and SQLite3MultipleCiphers in its Dart/Flutter, React Native, JavaScript Web, Node.js, Kotlin, and Swift SDKs. See [Data Encryption](/client-sdks/advanced/data-encryption). Ditto added opt-in encryption at rest in SDK 5.2 for Swift and Kotlin, and in 5.3 for React Native and JavaScript. It needs a native SDK, so it isn't available in web browsers.
+
+## Writes and Conflict Handling
+
+Ditto merges concurrent changes with CRDTs. Each data type has a fixed merge rule: a `REGISTER` field uses last-write-wins, and a `MAP` keeps keys that any peer adds. A mesh has no single authority to decide between conflicting changes, so the merge rules must give the same result on every peer. You choose the merge behavior by choosing data types.
+
+PowerSync treats your backend as the authority:
+
+1. Your app writes to the local SQLite database, and the client SDK adds each change to an upload queue.
+2. Your [mutation uploader](/handling-writes/write-path/overview) sends queued changes to your backend API, where you validate and authorize them with your existing rules.
+3. Your backend writes the changes to the source database.
+4. The committed state syncs back to every client that has the data.
+
+Because your backend applies each change, you decide how to handle conflicts. Last-write-wins needs no extra code. For other strategies, see [Handling Update Conflicts](/handling-writes/handling-update-conflicts) and [Custom Conflict Resolution](/handling-writes/custom-conflict-resolution). You can also [use CRDTs](/client-sdks/advanced/crdts) for data that needs them, such as collaborative text.
+
+## Integrating With Your Backend Database
+
+PowerSync connects to the database you already use. The PowerSync Service takes an initial snapshot of the data that your Sync Streams select, then reads ongoing changes from the database's change stream, such as Postgres logical replication or MongoDB change streams. The Service stores this data in [buckets](/architecture/powersync-service#bucket-system) for fast sync to clients. It can rebuild the buckets from your source database at any time. Your backend database stays the only source of truth.
+
+Ditto is the database. Ditto Server stores the authoritative copy of the data. To sync with another database, Ditto offers two options:
+
+- **MongoDB Connector:** Generally available to paying Ditto customers. It syncs collections in both directions or one direction, and can copy existing MongoDB data when you add a collection. It requires MongoDB 7.0.13 or later, and it can't connect through MongoDB Atlas private endpoints.
+- **Kafka change data capture (CDC):** A premium feature that streams Ditto changes out to Kafka. To write those changes into another database, you build and run the consumer.
+
+Ditto does not document a Postgres, MySQL, or SQL Server connector.
+
+### MongoDB
+
+|  | **PowerSync** | **Ditto** |
+| --- | --- | --- |
+| Status | GA | GA |
+| MongoDB versions | 7.0 and later | 7.0.13 and later, or 8.0 and later |
+| Existing data | Initial snapshot, then ongoing replication | Optional initial sync for each collection |
+| Filtering | Sync Streams filter documents within a collection for each user. | Configured per collection |
+| Atlas private endpoints | [Supported](/configuration/source-db/private-endpoints) on AWS | Not supported |
+| Writes back to MongoDB | Through your backend API | Through the connector |
+
+See [Types](/sync/types) for how PowerSync maps MongoDB types to SQLite.
+
+## Choosing What Syncs and Permissions
+
+In PowerSync, you define [Sync Streams](/sync/streams/overview) on the server with SQL-like queries. Clients subscribe to streams and can pass parameters, such as a project ID. Stream queries can use claims from the client's JWT, such as the user ID, and can filter on any column. The same queries control what each user can read. Your backend authorizes writes when it receives them.
+
+In Ditto, each device declares subscription queries that select the documents to sync. Your app must keep a reference to each subscription for as long as it needs the data. Permissions come from your authentication webhook, which returns read and write permission queries for each user. These queries can use only the document's `_id` field. To control access by another field, such as a location ID, you must include that field in a compound `_id`, which can't change after the document is created.
+
+## Authentication
+
+PowerSync clients connect with a JWT from your auth provider or your backend. Your app supplies the token through its authenticator, and the PowerSync Service verifies it with your provider's public keys (JWKS) or a shared secret. For development, you can create a [development token](/configuration/auth/development-tokens) for a specific user ID. It expires after 12 hours. See [Authentication](/configuration/auth/overview).
+
+Ditto's production mode sends the client's token through Ditto Server to an authentication webhook that you host. The webhook must accept and return Ditto's request and response formats, including the permissions for the user. Ditto's development mode uses one shared token for the app.
+
+## Consistency
+
+PowerSync gives clients [causal+ consistency](/architecture/consistency). A client applies synced changes only when it has a complete checkpoint, so it never shows part of a server transaction.
+
+Ditto guarantees causal consistency for documents in the same database, when the changes match subscriptions at the same priority. If a device subscribes to only some of the documents in a transaction, it receives only those documents.
+
+## Hosting and Open Source
+
+|  | **PowerSync** | **Ditto** |
+| --- | --- | --- |
+| Managed cloud | PowerSync Cloud | Ditto Cloud |
+| Self-hosting | Open Edition (free) or Enterprise Self-Hosted Edition, on any infrastructure that runs Docker | Ditto Operator for self-managed Kubernetes (private preview). Edge Server for local deployments (preview, not recommended for production). |
+| Local development | Run the PowerSync Service locally with Docker. See [Local Development](/tools/local-development). | Ditto suggests `kind` to test the Operator locally. |
+| Source code | Client SDKs and the PowerSync Service are open source (Apache 2.0). | Closed source |
+
+## Learn More
+
+- [Migrating from Atlas Device Sync](/migration-guides/atlas-device-sync)
+- [PowerSync architecture overview](/architecture/architecture-overview)
+- [Ditto documentation](https://docs.ditto.live/)

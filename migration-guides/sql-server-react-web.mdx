@@ -27,7 +27,9 @@ keywords:
 
 A React web point-of-sale (POS) app with a SQL Server backend must keep ringing up sales when the store's internet connection drops.
 
-The app in this guide is built with [Vite](https://vite.dev), [React](https://react.dev), and TypeScript, and runs in the browser. Its backend is an [ASP.NET Core minimal API](https://learn.microsoft.com/en-us/aspnet/core/fundamentals/minimal-apis) in C# on SQL Server. The migration to PowerSync keeps the SQL Server tables and changes one backend API endpoint. The app gets a local SQLite database in the browser, and it reads from and writes to only that database, online or offline. PowerSync syncs the local database with SQL Server.
+The app in this guide is designed to run in a browser. The stack is [Vite](https://vite.dev), [React](https://react.dev), and TypeScript. The backend API is an [ASP.NET Core "minimal API"](https://learn.microsoft.com/en-us/aspnet/core/fundamentals/minimal-apis) in C# with persistence via SQL Server.
+
+The migration to PowerSync keeps the existing SQL Server tables unchanged and changes one API endpoint on the backend. After the update, the app uses a local SQLite database in the browser. It reads from and writes to only that database. PowerSync maintains the sync between the local database and SQL Server.
 
 The POS app is only an example. The same architecture and migration steps apply to any React web app with a backend API on SQL Server.
 
@@ -91,12 +93,11 @@ The backend API signs RS256 tokens with `sub` set to the terminal ID and a `stor
 
 ### Failure Modes
 
-The REST-based app fails in these cases:
+The online-only app is rather brittle:
 
-- The app has no queue. If a sale fails to send, it stays in the cart, in the page's memory. It's lost if the tab closes, the page reloads, or the browser crashes before the cashier clicks **Charge** again.
-- If the cashier rings up a sale while the store is offline, the app shows an error and the sale isn't recorded.
-- If the page loads while the backend API is unreachable, the catalog is empty, so the cashier can't ring anything up.
-- If the back office changes a price or deactivates a product in SQL Server, the page keeps the old catalog until the cashier clicks **Refresh**, so sales ring up at the old price.
+- A sale that errors out will be kept in memory, until the cashier clicks **Charge** again. If the tab closes or the browser crashes the sale is lost forever.
+- A page that loads while offline shows an empty catalog, and is unusable because the cashier can't ring anything up.
+- If the back office deactivates a product or changes a price in SQL Server, the UI will not update until the cashier clicks the **Refresh** button. For example, this could result in sales being rung up with stale pricing.
 
 ### Baseline Code
 
@@ -127,7 +128,9 @@ async function charge() {
 
 ## Migrating to Offline-First with PowerSync
 
-After the migration is complete, the app reads and writes only its local SQLite database. The [PowerSync Service](/architecture/powersync-service) sends changes from SQL Server's [Change Data Capture](https://learn.microsoft.com/en-us/sql/relational-databases/track-changes/about-change-data-capture-sql-server) (CDC) to the browser. The [client SDK](/client-sdks/reference/javascript-web) calls your mutation uploader (a function you write, Step 5), which posts local writes to the existing backend API.
+After the migration is complete, the app reads and writes only its local SQLite database. When changes are made to the local DB, the [client SDK](/client-sdks/reference/javascript-web) calls your mutation uploader (see Step 5) to post local writes to the existing backend API.
+
+The [PowerSync Service](/architecture/powersync-service) reads SQL Server's [Change Data Capture](https://learn.microsoft.com/en-us/sql/relational-databases/track-changes/about-change-data-capture-sql-server) (CDC) and uses this to calculate the changes to send to the browser.
 
 For the full diff of the migration, including the backend API change, see the [comparison between `main` and `powersync-react`](https://github.com/powersync-community/powersync-pos-sql-server-react-web-demo/compare/main...powersync-react) in the companion repo.
 
@@ -144,11 +147,11 @@ flowchart LR
 
 |  | Before | After |
 | --- | --- | --- |
-| Reads | REST calls | Watch queries on local SQLite. The UI updates live. |
-| Writes | `POST` that fails offline | Write to SQLite. The client SDK adds the write to the [upload queue](/architecture/client-architecture#writing-data-via-sqlite-database-and-upload-queue) and calls your mutation uploader (Step 5) to post it. The client SDK retries an upload until the backend API accepts or rejects it. |
-| Back-office changes | Seen after a refresh | Appear in the browser without a refresh. |
-| IDs | SQL Server's `NEWID()` | Generated in the browser with `upper(uuid())`, stored as the same `UNIQUEIDENTIFIER`. |
-| Backend API | REST endpoints | Read endpoints are no longer needed once every device runs the new app. `POST /api/sales` stays and accepts the sale ID that the device generated. |
+| Reads | REST calls | Watch queries on local SQLite driving live UI updates. |
+| Writes | API `POST` requests that fail when offline | `INSERT/UPDATE` in SQLite. The PowerSync Client SDK adds the write to the [upload queue](/architecture/client-architecture#writing-data-via-sqlite-database-and-upload-queue). Your mutation uploader (Step 5) handles each upload. PowerSync SDK retries failed uploads. |
+| Back-office changes | Require app refresh/restart | Appear automatically (PowerSync updates DB data, live queries propagate changes to UI). |
+| IDs | SQL Server's `NEWID()` | Generated in the browser with `upper(uuid())`, stored as same `UNIQUEIDENTIFIER` column. |
+| Backend API | REST endpoints | Read endpoints no longer needed. Write endpoints stay with minor modifications (accept the sale ID the device generated). |
 
 ### Prompt for Your Coding Agent
 
@@ -218,13 +221,13 @@ When you finish, help me run these checks:
   SQL Server support is currently in a [Beta release](/resources/feature-status).
 </Note>
 
-The PowerSync Service reads every change to the tables that you enable CDC on, including writes that bypass the backend API, such as the back office's. A SQL Server Agent job fills CDC's change tables from the transaction log. The Service polls them and streams the changes to devices as [deltas](/resources/architecture-guides/offline-first-architecture#delta-sync-incremental-pull).
+The PowerSync Service reads every change to the tables where you enable CDC. This includes writes that bypass the backend API, such as a bulk update or migration by the back office. A SQL Server Agent job fills CDC's change tables from the transaction log.
 
 This step usually needs a DBA. For supported editions and versions, permissions, SQL Server Agent, delayed durability, and limitations, follow [SQL Server Setup](/configuration/source-db/setup#sql-server).
 
 ### The Setup Script
 
-The companion repo does this step in one idempotent script, [`db/powersync.sql`](https://github.com/powersync-community/powersync-pos-sql-server-react-web-demo/blob/powersync-react/db/powersync.sql), which runs after `db/init.sql`. Replace `pos` (the database) and the table names with your own. It targets a SQL Server 2022 that you administer: run it with `sqlcmd` as a sysadmin.
+The companion repo does this step in one idempotent script, [`db/powersync.sql`](https://github.com/powersync-community/powersync-pos-sql-server-react-web-demo/blob/powersync-react/db/powersync.sql), which runs after `db/init.sql`. Replace `pos` (the database) and the table names with your own. It targets SQL Server 2022, and requires administrator privileges, so you should run it with `sqlcmd` as a sysadmin.
 
 <Steps>
   <Step title="Fail Early If SQL Server Agent Is Off">
@@ -302,7 +305,7 @@ On either deployment, set up an [alert for replication errors](/maintenance-ops/
 
 ## Step 3: Define the Data That Each Device Gets
 
-Each device needs the full active catalog to ring up sales, and [its own store's sales](/resources/architecture-guides/offline-first-architecture#partial-sync) to look up and refund them. Use [Sync Streams](/sync/streams/overview) to define which rows go to which device:
+Each device needs the full catalog of active products, as well as any [sales that were made in its store](/resources/architecture-guides/offline-first-architecture#partial-sync) so that it can find and refund them. Use [Sync Streams](/sync/streams/overview) to define which data is synced to a device:
 
 ```yaml sync-config.yaml
 config:
@@ -323,12 +326,13 @@ streams:
       - SELECT * FROM sale_lines WHERE store_id = auth.parameter('store_id')
 ```
 
-- Each synced row needs an `id` column. These tables have one, so the streams select `*`. A table with another key name selects it `AS id`. Every table that a stream reads needs CDC (Step 1).
-- `auth.parameter('store_id')` is the `store_id` claim from the token in Step 2. The Service applies the filter, so other stores' sales never reach the device. The claim must match the synced form of a `UNIQUEIDENTIFIER`: uppercase. See [SQL Server Type Mapping](/sync/types#sql-server-type-mapping).
-- `active` is a `BIT`, synced as `1` or `0`, so `active = true` matches. A deleted row leaves devices the same way as a deactivated product, so devices need no [tombstone](/resources/architecture-guides/offline-first-architecture#tombstones-soft-deletes) handling.
-- `sale_lines` carries `store_id`, so the stream filters it directly. Put the scope key (`store_id` in this case) on every table that a stream filters by it. See [Denormalizing the Scope Key](/sync/advanced/reducing-bucket-count#denormalizing-the-scope-key).
+- Every table that a stream reads needs CDC (Step 1).
+- Each synced row needs an `id` column. If the table uses a different column as primary key then select it `AS id`.
+- The `active` column has type `BIT`; it syncs as 1/0 and can be matched with a boolean, such as `true`.
+- `auth.parameter('store_id')` is the `store_id` claim from Step 2. The Service applies filtering based on the `WHERE` clause. The claim must match the synced form of a `UNIQUEIDENTIFIER` (case must also match: uppercase in this example). See [SQL Server Type Mapping](/sync/types#sql-server-type-mapping).
+- `sale_lines` has a `store_id` column, allowing the stream to filter it directly. The scope key (`store_id` here) must be included in every table that a stream filters by it. See [Denormalizing the Scope Key](/sync/advanced/reducing-bucket-count#denormalizing-the-scope-key).
 
-After you change this file, restart the self-hosted Service, or deploy the Sync Config on PowerSync Cloud. The Service then reprocesses the data. For a large database, see [Update Sync Streams](/maintenance-ops/self-hosting/update-sync-streams).
+After you change this file, restart the self-hosted Service, or deploy the Sync Config on PowerSync Cloud. The Service reprocesses the data and updates streams. For a large database, see [Update Sync Streams](/maintenance-ops/self-hosting/update-sync-streams).
 
 ## Step 4: Swap the App's Reads to Local SQLite
 
@@ -338,7 +342,7 @@ Add `@powersync/web` version 2.7.0 or later, and `@powersync/react`: `pnpm add @
 
 ### Define the Schema
 
-PowerSync syncs SQL Server rows into SQLite, so each column type maps to a SQLite type. See [SQL Server Type Mapping](/sync/types#sql-server-type-mapping).
+PowerSync syncs SQL Server rows into SQLite, which means each SQL Server column type has to map to a SQLite type. The mapping is listed in [SQL Server Type Mapping](/sync/types#sql-server-type-mapping).
 
 The [client-side schema](/architecture/client-architecture#client-side-schema-and-sqlite-database-structure) declares the local tables. PowerSync adds the `id` column, so you don't declare it:
 
@@ -417,24 +421,25 @@ const { data: sales } = useQuery<Sale>(recentSalesSql)
 
 ### Code You Remove and Add
 
-Remove:
+You will remove:
 
 - The `getProducts()` and `getSales()` calls in `Api`, and their read types.
 - `load()`, its `useEffect`, and `send()` with its "Couldn't reach the server" error path (`errorText`).
 - The **Refresh** button.
 
-Add:
+You will add the following:
 
-- The Vite settings, the schema, `powersync.ts`, the mutation uploader (Step 5), and the watch queries.
-- The `<PowerSyncContext.Provider value={db}>` around `<App />` in `main.tsx`, so the hooks find the database.
-- A [sync status line](#step-7-test-offline-behavior).
-- In production, a diagnostics view and a logger that forwards warnings and errors. See [SDK Diagnostics](/maintenance-ops/production-readiness-guide#sdk-diagnostics).
+- The Vite settings and the schema.
+- `powersync.ts` and the mutation uploader (as shown in Step 5).
+- Watch queries in the UI screens and the provider (`<PowerSyncContext.Provider value={db}>`) around `<App />` in `main.tsx`.
+- A [sync status line](#step-7-test-offline-behavior) that allows the operator to diagnose error conditions.
+- In production you may wish to add a diagnostics view and a logger that forwards warnings and errors. See [SDK Diagnostics](/maintenance-ops/production-readiness-guide#sdk-diagnostics).
 
 If your app signs a device out or re-enrolls it, call `disconnectAndClear()` only once the upload queue is empty (see [Step 7](#step-7-test-offline-behavior)), because it deletes unsent writes.
 
 ## Step 5: Move Writes to the Upload Queue
 
-A sale must be saved even with no network, and it must reach SQL Server [exactly once](/resources/architecture-guides/offline-first-architecture#exactly-once-delivery). PowerSync records every local write in its upload queue, in the same transaction as the write. The upload queue does the job of an [outbox](/resources/architecture-guides/offline-first-architecture#outbox-pattern).
+Even when there is no network, it's critical that the sale is saved and reaches SQL Server [exactly once](/resources/architecture-guides/offline-first-architecture#exactly-once-delivery). PowerSync records every local write in its upload queue in the same transaction as the write, so the upload queue functions as an [outbox](/resources/architecture-guides/offline-first-architecture#outbox-pattern).
 
 ### Record a Sale Locally
 
@@ -470,7 +475,7 @@ The sale gets its ID first, from `upper(uuid())`, because its lines need it. Eac
 
 The backend API takes `store_id` from the token, so the device doesn't write it.
 
-A refund is one `INSERT` into `sales`, with `upper(uuid())` for its ID, `kind = 'refund'`, `original_sale_id` set, and the refunded sale's total. A device can refund a sale that hasn't uploaded yet, because the device created that sale's ID. See [Make Sales Append-Only](/resources/architecture-guides/offline-first-pos#4-make-sales-append-only).
+A refund is one `INSERT` into `sales` with `kind = 'refund'`. We set `original_sale_id` and the refunded total. A device is able to refund a sale that hasn't uploaded yet, because the device created the ID for the sale. See [Make Sales Append-Only](/resources/architecture-guides/offline-first-pos#4-make-sales-append-only).
 
 ### Upload Through the Existing API
 
@@ -513,15 +518,15 @@ export const uploadSale: MutationUploader = async ({ database }) => {
 }
 ```
 
-`opData` holds a JavaScript number for a `real` column, so the mutation uploader sends money as a `toFixed(2)` string. The backend API reads it into a `decimal` (`JsonNumberHandling.AllowReadingFromString` on the request's money properties), so no floating-point value reaches SQL Server. A value that doesn't parse gets a 400, not a 500 that the client SDK retries forever.
+We want to avoid a floating-point value reaching SQL Server, since this may lead to loss of precision. The `opData` holds a JavaScript number to represent a column with type `real`. The mutation uploader converts this using `toFixed(2)`, so that it can upload a string value that the backend API reads into a `decimal`. An invalid value (such as one that doesn't parse) gets a 400, ensuring that it will not be retried.
 
-The mutation uploader handles each response as [Use Your Existing API](/handling-writes/write-path/existing-api) describes. The companion repo has one write endpoint. If your app has several, route each table or operation to its own endpoint in the mutation uploader. Or send each transaction to one endpoint that routes its operations in the backend API, as the [Reference Write Implementation](/handling-writes/write-path/reference-write-implementation) does.
+The mutation uploader handles each response as we describe in [Use Your Existing API](/handling-writes/write-path/existing-api). The companion repo has one write endpoint. If your app has several endpoints, you need to route each table or operation to the appropriate endpoint in your mutation uploader. As an alternative, you can send all transactions to a single endpoint in the backend API and route the writes in the backend, as the [Reference Write Implementation](/handling-writes/write-path/reference-write-implementation) does.
 
 The client SDK runs the upload loop from `connect()` and retries uploads that throw. It uploads only while a tab with the app is open. See [When `uploadData()` is Called](/configuration/app-backend/client-side-integration#when-uploaddata-is-called) (the docs' name for the mutation uploader). Tabs in one browser profile share one database. On desktop browsers other than Safari, they also share one sync connection, through a shared worker. On Safari and mobile browsers, one tab syncs at a time. See [Multiple Tab Support](/client-sdks/reference/javascript-web-storage#multiple-tab-support).
 
 ### Change One Endpoint in the Backend API
 
-`POST /api/sales` now accepts the sale's `id` and `sold_at`, and each line's `id`, from the device. Uploads are retried, so the endpoint must be safe to repeat:
+We update `POST /api/sales` so that in addition to the existing fields, it accepts `id` and `sold_at`, as well as `id` for a sale line. Uploads may be retried if the API request fails, so this endpoint has to be able to accept repeated requests with the same data.
 
 ```cs SalesEndpoints.cs
 static async Task<IResult> CreateSale(SaleRequest request, ClaimsPrincipal user, PosDb db)
@@ -569,17 +574,19 @@ static async Task<IResult> CreateSale(SaleRequest request, ClaimsPrincipal user,
 }
 ```
 
-- **Why `Add()`**: A `MERGE` or an upsert with the device's ID would overwrite the stored sale. `Add()` makes EF Core send a plain `INSERT`, which fails on a duplicate key instead.
-- **Concurrent retries**: Two copies of the same request can both miss the check, for example from two tabs opened one right after the other. SQL Server then reports the second as duplicate key error 2627 (or 2601 for a unique index), and the catch returns 200, because the first copy's sale row exists. The refund check skips the request's own ID, so a copy that commits between the two checks doesn't get a 409.
-- **Errors a retry can't fix**: Return a 4xx, not a 500, for an error such as a foreign-key violation (547), so one sale doesn't block the queue. See [Use Your Existing API](/handling-writes/write-path/existing-api).
+Implementation notes:
 
-Deploy this endpoint change before any device runs the new app. The old endpoint ignores the device's ID, so each retry would store a duplicate sale.
+- `MERGE` or upsert with the device's ID could overwrite an existing record. Using `Add()` generates an `INSERT` statement, which fails on a duplicate key.
+- Two concurrent retries of the same request can both miss the check. The second then fails with a duplicate key error, and the endpoint returns 200, because the first copy already stored the sale. The refund check skips the request's own ID, so a copy that commits between the two checks doesn't get a 409.
+- Return a 4xx for errors a retry won't fix, such as a foreign-key violation, so they don't block the upload queue. See [Use Your Existing API](/handling-writes/write-path/existing-api).
+
+The old endpoint ignores the device's ID, so each retry would store a duplicate sale. To avoid this problem, you need to deploy this endpoint change before updating any devices to the new app.
 
 ### Business Rules Stay in the Backend API
 
 Apply every rule your backend API enforces the same way: 200 for a repeat first, then the rule, then a 4xx that the device shows.
 
-Many POS apps block refunds while offline, so allowing them is a choice. If your app allows them, the backend API must reject a second refund of the same sale, including one recorded offline: that device's upload gets the 409, and a banner tells the cashier. In production, record the rejected refund for a supervisor to review. See [Write Down Your Conflict Rules](/resources/architecture-guides/offline-first-pos#9-write-down-your-conflict-rules).
+Many POS apps block refunds while offline. Allowing them is a design choice you must make. If your app allows them, the backend API must reject a second refund of the same sale. A second refund receives a 409 response and a banner informs the cashier that the refund was rejected. In production, you should record the rejected refund for a supervisor to review. See [Write Down Your Conflict Rules](/resources/architecture-guides/offline-first-pos#9-write-down-your-conflict-rules).
 
 <Columns cols={2}>
   <Frame caption="Before: the second refund rejected while online.">
@@ -592,11 +599,13 @@ Many POS apps block refunds while offline, so allowing them is a choice. If your
 </Columns>
 
 <Warning>
-  **Before you ship**: The companion repo marks production hardening with `// Production:` comments. The most important ones:
+  **Before you ship**: There are a number of recommended production hardening steps to take. The companion repo marks these with `// Production:` comments.
 
-  - **An ID reused by another device or store**: The repeat check matches the other row, so the endpoint returns 200 and the new write is lost. Check who owns the existing row, and return 400.
-  - **The device clock**: `sold_at` comes from the device. Check it against the backend API's clock.
-  - **Rejected writes**: The mutation uploader removes a rejected sale or refund from the queue, and the client SDK removes it from the device at the next sync. Only the banner remains, until the page reloads. Keep rejected writes in a local-only table, or have the backend API record them in a dead-letter table that syncs back.
+  The most important ones are:
+
+  - If an ID is reused by another device or store, the endpoint returns 200, since this looks like a repeated API request. Since the request isn't retried, the new write is lost. The backend should check who owns the existing row, and return 400.
+  - The device clock is used to determine `sold_at`. The backend API should check it against its own clock and reject too much drift.
+  - Rejected writes are lost: the mutation uploader removes a rejected operation from the queue, and the client SDK removes it from the device. Keep rejected writes in a local-only table, or have the backend API record them in a dead-letter queue that syncs back to the device.
 </Warning>
 
 ## Step 6: Back-Office Price Changes Show Without a Refresh
@@ -611,7 +620,7 @@ To test offline behavior, stop the backend API and PowerSync Service containers:
 
 To load the page with no network, the app needs a service worker that [caches the app shell](https://developer.mozilla.org/en-US/docs/Web/Progressive_web_apps/Guides/Offline_and_background_operation), separate from the local database.
 
-The example app's [status line](/resources/architecture-guides/offline-first-pos#11-make-sync-status-visible-per-pos-device-and-per-store) reads `connected` from `useStatus()`. For writes waiting to upload, it watches the upload queue's table, `ps_crud`, with `useQuery('SELECT EXISTS (SELECT 1 FROM ps_crud) AS pending')`. "Changes pending." without "Offline." means uploads are failing, for example when the backend API is down.
+The example app's [status line](/resources/architecture-guides/offline-first-pos#11-make-sync-status-visible-per-pos-device-and-per-store) reads `connected` from `useStatus()`. It watches the upload queue's table, `ps_crud`, with `useQuery('SELECT EXISTS (SELECT 1 FROM ps_crud) AS pending')` to detect writes waiting for upload. If you see "Changes pending." without "Offline.", that means uploads are failing. Usually this means that the backend API is down.
 
 <Columns cols={2}>
   <Frame caption="Before: ringing up a sale with no network shows an error.">
@@ -623,24 +632,32 @@ The example app's [status line](/resources/architecture-guides/offline-first-pos
   </Frame>
 </Columns>
 
-The upload queue is in the local SQLite database, so a closed tab, a reload, or a crashed browser doesn't lose unsent sales. To check, close the browser while offline, then open the page again. Queued sales still show, and they upload once the backend API and the Service are back. Run each register in a persistent browser profile: a guest, private, or ephemeral kiosk profile, or a policy that clears site data on exit, deletes the local database and its unsent sales.
+The upload queue is stored in the local SQLite database. This means that it will persist through a crash or page reload.
 
-With `OPFSCoopSyncVFS`, SQLite's default `synchronous = FULL` applies, so each transaction is flushed to OPFS before the write returns. There's nothing to configure. What survives a power cut beyond that depends on the browser and the OS.
+You can verify this behavior by closing and reopening the browser while the backend API is offline. Check that the queued sales are still visible and that they upload once the backend API and the Service are available.
+
+Make sure that when you close the browser the site data is not cleared and the local database is retained. If you lose data when closing the browser, you should try using a persistent browser profile.
+
+SQLite's default `synchronous = FULL` mode will be applied when the database uses `OPFSCoopSyncVFS`. This means that each transaction is flushed before the write completes. The exact behavior during a crash depends on the browser and the OS.
 
 <Warning>
-  When the page loads, `resolveCredentials()` calls the token endpoint. If the backend API is down, the app can't connect to the PowerSync Service, so nothing downloads or uploads. Local reads and writes still work. To keep downloads running through an API outage, store the last token where it survives a reload, and return it from `resolveCredentials()` until it expires.
+  When the page loads, `resolveCredentials()` is called to obtain an auth token from the token endpoint. If the backend API is down, the app can't obtain a token which means that it can't connect to the PowerSync Service, blocking the sync and uploads, although local reads and writes still work. To keep downloads running through an API outage, store the last token in a cookie or local storage, and return it from `resolveCredentials()` for as long as it is valid.
 </Warning>
 
 ## Schema Changes
 
-In SQL Server, a new column needs a new CDC capture instance. For example, to add an optional `discount` to `sale_lines` with `ALTER TABLE sale_lines ADD discount DECIMAL(10,2) NULL`:
+In SQL Server, a new column will require a new CDC capture instance.
 
-1. Run the `ALTER TABLE`. Replication continues without the new column.
-2. [Create a second capture instance](/maintenance-ops/implementing-schema-changes#creating-a-new-capture-instance) for the table, with a new name (a table can have at most two), and disable the old one once the redeployed Sync Config (step 3 below) is active.
-3. Redeploy the Sync Config. A self-hosted Service redeploys only when the file has changed, so change it (a comment is enough) and restart the Service. Devices switch once the new deployment is active.
-4. On the client, add `discount: column.real` to `sale_lines`. The client schema needs no migration. If the app writes the field, add it to the mutation uploader's payload, and accept it in the endpoint.
+For example, when adding a discount with `ALTER TABLE sale_lines ADD discount DECIMAL(10,2) NULL`:
 
-For other changes, such as dropping or renaming columns, see [SQL Server Specifics](/maintenance-ops/implementing-schema-changes#sql-server-specifics).
+1. Run the `ALTER TABLE`. At this point, replication will continue without the new column.
+2. [Create a second capture instance](/maintenance-ops/implementing-schema-changes#creating-a-new-capture-instance) for the table (a table can have at most two). Use a new name for this capture instance.
+3. Redeploy the Sync Config. A self-hosted Service redeploys when the file has changed, so you will need to change the file (adding a comment is sufficient) and restart the Service.
+4. Devices switch once the new deployment is active. Update the app to add the new field to the schema with `discount: column.real`.
+5. If the app also writes to the field, make provision for it in the mutation uploader and the API endpoint.
+6. Disable the old capture instance once the redeployed Sync Config (step 3 above) is active.
+
+For other changes (such as dropping or renaming columns), see [SQL Server Specifics](/maintenance-ops/implementing-schema-changes#sql-server-specifics).
 
 ## Next Steps
 

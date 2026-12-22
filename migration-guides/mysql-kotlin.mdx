@@ -30,6 +30,8 @@ This guide takes an online-only Android POS app and makes it work offline. The a
 
 The example is a simplified POS app for a coffee counter. Each device in the store (`terminal_id` in the schema) rings up sales from the catalog and refunds earlier sales. The back office writes prices and products directly to MySQL, as an ERP or a merchandising tool would.
 
+The POS app is only an example. The same architecture and migration steps apply to any Kotlin Android app with a REST API on MySQL.
+
 The [companion repo](https://github.com/powersync-community/powersync-pos-mysql-kotlin-demo) has both versions: the original REST app on the `main` branch, and the PowerSync version on the `powersync-android` branch. To run the app on an emulator, see the repo's [README](https://github.com/powersync-community/powersync-pos-mysql-kotlin-demo#readme).
 
 ## The Starting Point: An Online-Only REST App
@@ -125,6 +127,8 @@ private fun run(action: suspend () -> Unit) {
 
 The app reads and writes its local SQLite database. The [PowerSync Service](/architecture/powersync-service) streams changes from MySQL's binlog to the device, and the [client SDK](/client-sdks/reference/kotlin) uploads local writes through the existing backend API.
 
+On Android, the usual way to build this yourself is [Room](https://developer.android.com/training/data-storage/room) for the local database and [WorkManager](https://developer.android.com/develop/background-work/background-tasks/persistent) for uploads, with an outbox table and change polling that you write. For what PowerSync replaces, see [How This Compares with Room and WorkManager](#how-this-compares-with-room-and-workmanager).
+
 For the full diff of the migration, including the backend API change, see the [comparison between `main` and `powersync-android`](https://github.com/powersync-community/powersync-pos-mysql-kotlin-demo/compare/main...powersync-android) in the companion repo.
 
 ```mermaid
@@ -151,14 +155,14 @@ flowchart LR
 To have a coding agent do this migration, copy this prompt.
 
 ```text Build with AI expandable icon=sparkles wrap
-You are migrating this project, an online-only Android point-of-sale (POS) app (Kotlin, Jetpack Compose) with a Spring Boot backend API and MySQL, to PowerSync, so that it works offline. The app will read and write a local SQLite database. PowerSync streams changes from the MySQL binlog to the device, and the app uploads local writes through the existing backend API.
+You are migrating this project, an online-only Kotlin Android app with a REST backend API on MySQL, to PowerSync, so that it works offline. The app will read and write a local SQLite database. PowerSync streams changes from the MySQL binlog to the device, and the app uploads local writes through the existing backend API.
 
 ## Sources
 
 Read these before you explore this project:
 
 - The migration guide (follow its steps in order): https://docs.powersync.com/migration-guides/mysql-kotlin.md
-- The companion repo: https://github.com/powersync-community/powersync-pos-mysql-kotlin-demo. The `main` branch is the online-only app, and the `powersync-android` branch is the migrated app (it includes the backend API change from the `powersync-backend` branch). The full migration diff is https://github.com/powersync-community/powersync-pos-mysql-kotlin-demo/compare/main...powersync-android. Use the diff as the reference implementation, and map each change onto this project.
+- The companion repo, a worked example of the same migration: https://github.com/powersync-community/powersync-pos-mysql-kotlin-demo. `main` is the online-only app, and `powersync-android` is the migrated app, including the backend API change. The full diff is https://github.com/powersync-community/powersync-pos-mysql-kotlin-demo/compare/main...powersync-android. Map each change onto this project, then check your result against that diff.
 
 PowerSync publishes agent skills for its SDKs, backend integration, and debugging. Install them before you explore, unless this project already has them (look for a `powersync` skill):
 
@@ -209,13 +213,11 @@ These come from the guide. Treat them as requirements:
 
 When you finish, help me run these checks:
 
-1. Start the app online. The data loads from the local database.
-2. Ring up a sale online. It reaches MySQL, and it syncs back as one row, not two.
-3. Change a price directly in MySQL. The app updates without a refresh.
-4. Cut the network, ring up a sale, and reconnect. The upload succeeds.
-5. Start the app with no network. The catalog still shows.
-6. Ring up a sale offline, force-stop the app, open it again, then reconnect. The sale uploads.
-7. Refund the same sale on two devices, one of them offline, then reconnect. The app shows the rejection, and the rejected write is kept.
+1. Start the app online, then again with no network. Both times, the data loads from the local database.
+2. Make a write online. It reaches MySQL, and it syncs back as one row, not two.
+3. Change a row directly in MySQL. The app updates without a refresh.
+4. Make a write offline, force-stop the app, open it again, then reconnect. The write uploads.
+5. Make a write that a business rule rejects (for example, from a device that was offline), then reconnect. The app shows the rejection, and the rejected write is kept.
 ```
 
 ## Step 1: Prepare MySQL for Binlog Replication
@@ -410,7 +412,7 @@ The screen collects it with `collectAsState()`.
 
 ## Step 5: Move Writes to the Upload Queue
 
-A sale must be saved even with no network, and it must reach MySQL [exactly once](/resources/architecture-guides/offline-first-architecture#exactly-once-delivery). PowerSync records every local write in its upload queue, in the same transaction as the write. The upload queue is the [outbox](/resources/architecture-guides/offline-first-architecture#outbox-pattern), so you don't need an outbox table in [Room](https://developer.android.com/training/data-storage/room).
+A sale must be saved even with no network, and it must reach MySQL [exactly once](/resources/architecture-guides/offline-first-architecture#exactly-once-delivery). PowerSync records every local write in its upload queue, in the same transaction as the write. The upload queue is the [outbox](/resources/architecture-guides/offline-first-architecture#outbox-pattern), so you don't need an outbox table in Room.
 
 ### Record a Sale Locally
 
@@ -484,7 +486,7 @@ private operator fun CrudEntry.get(column: String) = opData?.get(column) // opDa
 
 `uploadData()` handles each response as the [existing API guide](/handling-writes/write-path/existing-api) describes. On a 401, the API client (`Api.kt`) fetches a new token and tries once more before it throws.
 
-The client SDK runs the upload loop from `connect()` and retries uploads that throw, so you don't need a [WorkManager](https://developer.android.com/develop/background-work/background-tasks/persistent) job. Uploads continue while the Service is down, as long as the backend API responds. See [When `uploadData()` is Called](/configuration/app-backend/client-side-integration#when-uploaddata-is-called). For uploads while the app is in the background, see [Background Syncing](/client-sdks/advanced/background-syncing).
+The client SDK runs the upload loop from `connect()` and retries uploads that throw, so you don't need a WorkManager job. Uploads continue while the Service is down, as long as the backend API responds. See [When `uploadData()` is Called](/configuration/app-backend/client-side-integration#when-uploaddata-is-called). For uploads while the app is in the background, see [Background Syncing](/client-sdks/advanced/background-syncing).
 
 ### Change One Endpoint in the Backend API
 
@@ -614,7 +616,7 @@ See [MySQL Specifics](/maintenance-ops/implementing-schema-changes#mysql-specifi
 
 ## How This Compares with Room and WorkManager
 
-The usual Android alternative uses [Room](https://developer.android.com/training/data-storage/room) for the local database and [WorkManager](https://developer.android.com/develop/background-work/background-tasks/persistent) for uploads:
+This table compares a Room and WorkManager build with PowerSync:
 
 |  | Room + WorkManager | PowerSync |
 | --- | --- | --- |

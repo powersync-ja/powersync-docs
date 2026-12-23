@@ -138,6 +138,10 @@ let db = PowerSyncDatabase(
 
 <AuthenticatorIntro />
 
+<Note>
+  `Authenticator` and the `connect()` overloads that take an `authenticator` or a `mutationUploader` require Swift SDK 1.17.0 or later. Older versions take a connector that implements `PowerSyncBackendConnectorProtocol`.
+</Note>
+
 **Example:**
 
 ```swift
@@ -271,6 +275,7 @@ func deleteTodo(id: String) async throws {
 **Example:**
 
 ```swift
+// Requires PowerSync Swift SDK 1.17.0 or later.
 import PowerSync
 
 func uploadData(database: PowerSyncDatabaseProtocol) async throws {
@@ -293,6 +298,28 @@ try await db.connect(
     options: ConnectOptions()
 )
 ```
+
+### Reading Mutation Values
+
+Each `CrudEntry` in a transaction has the row's `id`, the operation (`op`), the `table`, and the written columns in `opDataTyped`. `opDataTyped` maps each column name to a `JsonValue`, such as `.string`, `.int`, `.double`, `.bool` or `.null`. Use it in new code. `opData` gives every value as a `String` and is kept for backwards compatibility.
+
+A `real` column that holds a whole number arrives as `.int`, so `9.0` reads as `.int(9)`. Handle both `.int` and `.double` for numeric columns. For money, format the value as a decimal string before you send it, so that your backend doesn't parse a float:
+
+```swift
+import Foundation
+import PowerSync
+
+func money(_ value: JsonValue?) -> String? {
+    switch value {
+    case .int(let i): return String(format: "%.2f", Double(i))
+    case .double(let d): return String(format: "%.2f", d)
+    case .string(let s): return s
+    default: return nil
+    }
+}
+```
+
+`String(format:)` without a `locale:` argument formats with a period as the decimal separator in every locale.
 
 ## Waiting for the Latest Server Data
 
@@ -323,11 +350,11 @@ let db = PowerSyncDatabase(
 )
 ```
 
-The `DefaultLogger` supports the following severity levels: `.debug`, `.info`, `.warn`, `.error`.
+The `DefaultLogger` supports the following severity levels: `.debug`, `.info`, `.warning`, `.error`, `.fault`.
 
 ## App Groups and App Extensions
 
-By default, the Swift SDK stores databases in `applicationSupportDirectory`. If you want to share local databases between multiple apps in an app group, provide an absolute path (starting with `/`) as `dbFilename` when calling `PowerSyncDatabase`. The path should point towards a file in the app group's [shared container](https://developer.apple.com/documentation/xcode/configuring-app-groups#Access-an-app-groups-shared-container).
+By default, the Swift SDK stores databases in a `databases` folder inside the app's Application Support directory (`Library/Application Support/databases/<dbFilename>`). If you want to share local databases between multiple apps in an app group, provide an absolute path (starting with `/`) as `dbFilename` when calling `PowerSyncDatabase`. The path should point towards a file in the app group's [shared container](https://developer.apple.com/documentation/xcode/configuring-app-groups#Access-an-app-groups-shared-container).
 
 <Warning>
   Support for app groups and extensions was added in version 1.15, and is experimental.

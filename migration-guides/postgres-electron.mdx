@@ -1,0 +1,786 @@
+---
+title: "Migrating a Postgres and Electron Point of Sale App to Offline-First"
+description: "Make an online-only Electron point-of-sale (POS) app work offline with PowerSync, while you keep Postgres and your existing Express API."
+sidebarTitle: "Postgres and Electron"
+keywords:
+  - "postgres"
+  - "postgresql"
+  - "logical replication"
+  - "wal"
+  - "electron"
+  - "desktop"
+  - "node.js"
+  - "express"
+  - "react"
+  - "typescript"
+  - "point of sale"
+  - "pos"
+  - "retail"
+  - "offline"
+  - "offline mode"
+---
+
+<Tip>
+  To have a coding agent migrate your app, skip to the [Prompt for Your Coding Agent](#prompt-for-your-coding-agent) section below.
+</Tip>
+
+An Electron point-of-sale (POS) app with a Postgres backend must keep ringing up sales when the store's internet connection drops.
+
+The app in this guide is designed to run on a desktop register. The stack is [Electron](https://www.electronjs.org), [React](https://react.dev), and TypeScript. The backend API is an [Express](https://expressjs.com) app in TypeScript on Node.js with persistence via Postgres. In the Electron app, the renderer process draws the UI, and the main process, which has access to files and the network, makes the API calls.
+
+The migration to PowerSync keeps the existing Postgres tables unchanged and changes one API endpoint on the backend. After the update, the app uses a local SQLite database, in a file that the main process opens. It reads from and writes to only that database. PowerSync maintains the sync between the local database and Postgres.
+
+The POS app is only an example. The same architecture and migration steps apply to any Electron app with a backend API on Postgres.
+
+The [companion repo](https://github.com/powersync-community/powersync-pos-postgres-electron-demo) has both versions: the original REST app on the `main` branch, and the PowerSync version on the `powersync-electron` branch. The [full diff](https://github.com/powersync-community/powersync-pos-postgres-electron-demo/compare/main...powersync-electron) includes the backend API change. To run either version locally, see the repo's [README](https://github.com/powersync-community/powersync-pos-postgres-electron-demo#readme).
+
+## The Starting Point: An Online-Only REST App
+
+The app calls the backend API for everything. It keeps the catalog, the cart, and recent sales only in the app's memory, in React state, so the app has nothing to show without the network. The renderer sends each request to the main process over inter-process communication (IPC).
+
+```mermaid
+flowchart LR
+  subgraph App["Electron app (TypeScript)"]
+    UI["Renderer<br/>(React)"] -->|IPC| Main["Main process"]
+  end
+  Main -->|fetch| API["Backend API<br/>(Express, TypeScript)"]
+  API --> DB[("Postgres")]
+  BackOffice["Back office"] --> DB
+```
+
+The Postgres database has three tables. Every key is a `UUID`:
+
+```sql db/init.sql
+CREATE TABLE products (
+  id     UUID          PRIMARY KEY DEFAULT gen_random_uuid(),
+  sku    VARCHAR(32)   NOT NULL UNIQUE,
+  name   VARCHAR(200)  NOT NULL,
+  price  NUMERIC(10,2) NOT NULL,
+  active BOOLEAN       NOT NULL DEFAULT true
+);
+
+-- A sale or a refund. A refund points at the sale it refunds and has no lines.
+CREATE TABLE sales (
+  id               UUID           PRIMARY KEY DEFAULT gen_random_uuid(),
+  store_id         UUID           NOT NULL,
+  terminal_id      VARCHAR(64)    NOT NULL,
+  sold_at          TIMESTAMPTZ(3) NOT NULL DEFAULT now(),
+  total            NUMERIC(10,2)  NOT NULL,
+  kind             VARCHAR(10)    NOT NULL DEFAULT 'sale' CHECK (kind IN ('sale', 'refund')),
+  original_sale_id UUID
+);
+CREATE INDEX ix_sales_store_sold ON sales (store_id, sold_at);
+CREATE INDEX ix_sales_original ON sales (original_sale_id);
+
+-- store_id is repeated here so reports by store don't need a join.
+CREATE TABLE sale_lines (
+  id         UUID          PRIMARY KEY DEFAULT gen_random_uuid(),
+  sale_id    UUID          NOT NULL,
+  store_id   UUID          NOT NULL,
+  product_id UUID          NOT NULL,
+  qty        INTEGER       NOT NULL,
+  unit_price NUMERIC(10,2) NOT NULL -- the price at the time of the sale
+);
+CREATE INDEX ix_sale_lines_sale ON sale_lines (sale_id);
+
+-- ...seed data, and the API's role.
+```
+
+If your tables use integer keys (`SERIAL` or `IDENTITY`), the device writes a UUID column, and a Postgres trigger or the backend API maps it to the integer key. See [Sequential ID Mapping](/client-sdks/advanced/sequential-id-mapping).
+
+The backend API signs RS256 tokens with `sub` set to the terminal ID, `aud` set to `pos-api`, and a `store_id` claim, and publishes its public key at `/.well-known/jwks.json`. The repo's `POST /api/auth/token` endpoint stands in for your real authentication flow.
+
+`POST /api/sales` records a sale or a refund. It enforces the app's one business rule: a second refund of the same sale gets a 409, "This sale was already refunded." Ordinary sales are always accepted.
+
+### Failure Modes
+
+The online-only app is rather brittle:
+
+- A sale that errors out stays in memory until the cashier clicks **Charge** again. If the app quits or crashes, or the PC loses power, the sale is lost forever. If the API saved the sale but its response timed out, clicking **Charge** again records the sale twice.
+- An app started offline shows an empty catalog, and is unusable because the cashier can't ring anything up.
+- If the back office deactivates a product or changes a price in Postgres, the UI doesn't update until the cashier clicks the **Refresh** button. For example, this could result in sales being rung up with stale pricing.
+
+### Baseline Code
+
+`charge()` asks the main process to post the sale. If the call fails, the app shows an error banner and keeps the cart, so the cashier can click **Charge** again. Nothing is queued or retried:
+
+```tsx src/renderer/src/App.tsx
+async function charge() {
+  let result: Result<void>
+  // ...disable the buttons during the call.
+  try {
+    result = await pos.charge(toLines(cart))
+    if (!('error' in result)) setCart([]) // an error keeps the cart
+  } finally {
+    // ...enable the buttons.
+  }
+  await show(result) // show the error, or reload the lists
+}
+```
+
+## Migrating to Offline-First with PowerSync
+
+After the migration is complete, the app reads and writes only its local SQLite database. When changes are made to the local DB, the [client SDK](/client-sdks/reference/node) calls your mutation uploader (see [Step 5](#step-5-move-writes-to-the-upload-queue)) to post local writes to the existing backend API.
+
+The [PowerSync Service](/architecture/powersync-service) reads Postgres's [logical replication](https://www.postgresql.org/docs/current/logical-replication.html) stream and uses this to calculate the changes to send to the app.
+
+```mermaid
+flowchart LR
+  subgraph App["Electron app"]
+    Main["Main process<br/>(local SQLite)"] <-->|IPC| UI["Renderer<br/>(React)"]
+  end
+  Main -->|"uploads writes"| API["Backend API<br/>(Express, TypeScript)"]
+  API --> DB[("Postgres")]
+  BackOffice["Back office"] --> DB
+  DB -->|"logical replication"| PS["PowerSync<br/>Service"]
+  PS -->|"streams changes"| Main
+```
+
+### What Changes and What Stays
+
+|  | Before | After |
+| --- | --- | --- |
+| Reads | REST calls | [Watch queries](/client-sdks/watch-queries) on local SQLite, sent to the renderer over IPC, driving live UI updates. |
+| Writes | API `POST` requests that fail when offline | `INSERT` in SQLite. The PowerSync Client SDK adds the write to the [upload queue](/architecture/client-architecture#writing-data-via-sqlite-database-and-upload-queue). Your mutation uploader ([Step 5](#step-5-move-writes-to-the-upload-queue)) handles each upload. PowerSync SDK retries failed uploads. |
+| Back-office changes | Require a click on **Refresh** | Appear automatically (PowerSync updates the local database, watch queries propagate changes to UI). |
+| IDs | Postgres's `gen_random_uuid()` | Generated on the device with `uuid()`, stored in the same `UUID` column. |
+| Backend API | REST endpoints | Read endpoints no longer needed. The write endpoint stays with minor modifications (accept the IDs and the sale time from the device, and return 200 for a repeat). |
+
+### Prompt for Your Coding Agent
+
+To have a coding agent do this migration, copy this prompt.
+
+```text Build with AI expandable icon=sparkles wrap
+You are migrating this project, an online-only Electron app with its own backend API on Postgres, to PowerSync, so that it works offline. The app's main process will read and write a local SQLite database. PowerSync sends changes from Postgres logical replication to the app, and the app uploads local writes through the existing backend API.
+
+## Sources
+
+Read these before you explore this project:
+
+- The migration guide (follow its steps in order): https://docs.powersync.com/migration-guides/postgres-electron.md
+- The companion repo, a worked example of the same migration: https://github.com/powersync-community/powersync-pos-postgres-electron-demo. `main` is the online-only app, and `powersync-electron` is the migrated app, including the backend API change. The full diff is https://github.com/powersync-community/powersync-pos-postgres-electron-demo/compare/main...powersync-electron. Map each change onto this project, then check your result against that diff.
+
+## Explore, then interview me
+
+Explore this project first. Find:
+
+1. The tables the app reads and writes, how each primary key is generated (`gen_random_uuid()`, `SERIAL`, or `IDENTITY`), and the column types for money and timestamps.
+2. The HTTP client, every read and write call the app makes and which process makes it, the preload script and its IPC functions, and where screen state lives.
+3. The backend API's write endpoints, the business rules they enforce, and the status codes they return.
+4. How the app gets its auth token, and whether the backend API publishes a JWKS.
+5. The bundler and the packager.
+
+Then ask me, in one batch, everything that you can't determine and that affects correctness. Always ask:
+
+- Which data each device gets (the Sync Streams).
+- Whether I use PowerSync Cloud or self-host the PowerSync Service, and how the Service reaches Postgres.
+- Where Postgres is hosted, and whether `wal_level` can be set to `logical`, which needs a restart.
+- Who can create roles and publications.
+
+## Requirements
+
+These come from the guide and the pages it links. Treat them as requirements:
+
+- Use `@powersync/node` version 1.3.0 or later in the main process. Connect with `db.connect({ powerSyncEndpoint, authenticator, upload })`, not a `PowerSyncBackendConnector`.
+- Use `better-sqlite3` 13. It ships prebuilt binaries that load in Electron, so add a rebuild step only if the driver fails to load. In electron-builder, set `npmRebuild: false`, unless another native module in this project needs a rebuild.
+- Give the database a custom worker that loads the PowerSync extension from `app.asar.unpacked`. The SDK's default worker fails in a packaged app.
+- Expose named functions to the renderer through `contextBridge`, never SQL or `ipcRenderer`. Keep `contextIsolation` and the sandbox on.
+- Allow one app instance per profile, with `app.requestSingleInstanceLock()`.
+- In `initializeConnection`, set `PRAGMA synchronous = FULL` and `PRAGMA fullfsync = ON` on the writer, so that a power cut doesn't lose a committed write.
+- Prepare Postgres as https://docs.powersync.com/configuration/source-db/setup.md#postgres describes. List the synced tables in the `powersync` publication.
+- Tables the app writes use `UUID` keys. For integer keys, follow https://docs.powersync.com/client-sdks/advanced/sequential-id-mapping.md
+- Generate IDs with `uuid()` inside the SQLite `INSERT` (a parent's ID from `SELECT uuid()` in the same transaction). The mutation uploader forwards each entry's `id`, and the backend API stores it.
+- Write device timestamps as `strftime('%Y-%m-%dT%H:%M:%f', 'now') || '000Z'`, the format that `TIMESTAMPTZ` syncs in with `edition: 3` in the Sync Config. For other column types, see https://docs.powersync.com/sync/types.md#postgres-type-mapping
+- `NUMERIC` syncs as text. Keep money exact on the device (text or integer cents), upload it as a decimal string, and pass it to Postgres as a decimal.
+- Put the scope key that the streams filter on (such as `store_id`) on every table that a stream filters by it: https://docs.powersync.com/sync/advanced/reducing-bucket-count.md#denormalizing-the-scope-key. Sync each device's own writes back to it. Tokens carry every claim the streams filter on.
+- Each write endpoint accepts the device's `id`, and returns 200 for a repeat before it checks business rules. On duplicate key error `23505`, roll back, then return 200 only if the row with the request's `id` exists. Use a plain `INSERT`, not `ON CONFLICT DO UPDATE`.
+- Return 400 for an invalid value, for a value that Postgres can't store (SQLSTATE class 22), for a duplicate key when no row has the request's `id`, and for an existing `id` that belongs to another store or device. A 400 is a rejection: the write leaves the upload queue and the device, so the app must keep it.
+- Other database errors, such as a foreign key violation, stay 500. That keeps the write queued, and blocks the writes behind it, so alert on a queue that keeps growing.
+- Store the time the backend API received each write in a new nullable column, and flag a device timestamp that looks wrong. Don't reject the write: an offline write can arrive days later.
+- Deploy the endpoint change before any device runs the new app. Call `disconnectAndClear()` only once the upload queue is empty.
+- In your mutation uploader, handle every entry in the transaction, or fail. Never complete a transaction with an entry you didn't send.
+- In your mutation uploader, classify every response:
+  - Success: only a 2xx response that comes from the backend API. Check that its body has an `id`, not that it equals the one you sent.
+  - 401, with or without the API's error body: refresh the token and retry once. If that fails too, keep the write queued.
+  - 408 and 429: retry.
+  - Any other 4xx: a rejection only if it carries the backend API's own error body. Retry the rest (a proxy's or load balancer's).
+  - A failed token request: keep the write queued. It isn't a rejection, whatever its status code.
+  - Everything else: let it propagate, so the client SDK retries.
+- On a rejection, remove the write from the queue, and tell the user. Keep each rejected write (local table or server dead-letter) so none is lost silently.
+- Don't add a second queue (a hand-written outbox table, a JSON file, `electron-store`, or IndexedDB) next to PowerSync's upload queue.
+- Keep business rules in the backend API.
+
+## Verify
+
+When you finish, help me run these checks:
+
+1. Start the app online, then again with the backend API and the PowerSync Service unreachable. Both times, the data loads from the local database.
+2. Make a write online. It reaches Postgres as `UUID`, `NUMERIC`, and `TIMESTAMPTZ` values, and it syncs back as one row, not two.
+3. Change a row directly in Postgres. The app updates without a refresh.
+4. Make a write offline, kill the app, start it again, then reconnect. The write uploads. Run this check on a packaged build too.
+5. Make a write that a business rule rejects (for example, from a device that was offline), then reconnect. The app shows the rejection, and the rejected write is kept.
+```
+
+## Step 1: Prepare Postgres for Logical Replication
+
+The PowerSync Service reads every change to the tables in a Postgres publication. This includes writes that bypass the backend API, such as a bulk update or migration by the back office. The Service reads the changes from Postgres's write-ahead log (WAL).
+
+This step usually needs someone with admin rights on the database. For supported versions and hosted providers, follow [Postgres Setup](/configuration/source-db/setup#postgres).
+
+### The Setup Script
+
+The companion repo creates the role and the publication in [`db/powersync.sql`](https://github.com/powersync-community/powersync-pos-postgres-electron-demo/blob/powersync-electron/db/powersync.sql), which runs after `db/init.sql`. Replace the table names with your own.
+
+<Steps>
+  <Step title="Turn On Logical Replication">
+    Set `wal_level = logical`, then restart Postgres to apply it. The repo sets it in [`docker-compose.yml`](https://github.com/powersync-community/powersync-pos-postgres-electron-demo/blob/powersync-electron/docker-compose.yml).
+  </Step>
+  <Step title="Create the Role and the Publication">
+    ```sql
+    -- The PowerSync Service connects as this role: it reads the WAL, bypasses row-level security,
+    -- and can SELECT only from the synced tables.
+    CREATE ROLE powersync_role WITH REPLICATION BYPASSRLS LOGIN PASSWORD 'powersync'; -- local development password
+    GRANT SELECT ON products, sales, sale_lines TO powersync_role;
+    
+    -- The name must be "powersync". List only the tables that sync.
+    CREATE PUBLICATION powersync FOR TABLE products, sales, sale_lines;
+    
+    -- Production: the PowerSync Service creates a replication slot. While the Service is stopped, Postgres keeps the WAL
+    -- that the Service hasn't read yet, until the disk is full. Set max_slot_wal_keep_size, and alert on replication slot lag.
+    ```
+  </Step>
+</Steps>
+
+To size `max_slot_wal_keep_size` and monitor replication slot lag, see [Managing and Monitoring Replication Lag](/maintenance-ops/production-readiness-guide#managing-and-monitoring-replication-lag).
+
+## Step 2: Run the PowerSync Service
+
+Devices get their data from the [PowerSync Service](/architecture/powersync-service), which holds each device's sync data and streams changes to it.
+
+### PowerSync Cloud
+
+Create a [PowerSync Cloud instance](/configuration/powersync-service/cloud-instances) and connect it to Postgres as `powersync_role` from [Step 1](#step-1-prepare-postgres-for-logical-replication). PowerSync Cloud hosts [bucket storage](/architecture/powersync-service#bucket-storage) for you.
+
+Allow [PowerSync's IP addresses](/configuration/source-db/security-and-ip-filtering) to connect to Postgres, or use a [Private Endpoint](/configuration/source-db/private-endpoints). In the instance's client auth settings, set the JWKS URI to your backend API's JWKS, at a URL that PowerSync Cloud can reach from the internet, or [paste the JWKS itself](/configuration/auth/custom#powersync-cloud-configuration).
+
+### Self-Hosted PowerSync
+
+The companion repo [self-hosts](/intro/self-hosting) the PowerSync Service with Docker Compose, in its `docker-compose.yml`. For [bucket storage](/configuration/powersync-service/self-hosted-instances#postgres-storage), the repo uses a separate database on the same Postgres server, with its own role. The end of `db/powersync.sql` creates both.
+
+```yaml service.yaml
+replication:
+  connections:
+    - type: postgresql
+      uri: postgresql://powersync_role:powersync@postgres:5432/pos
+      sslmode: disable # local development only. Production: remove this line (the default is verify-full).
+
+# Production: for higher scale, we recommend MongoDB bucket storage.
+storage:
+  type: postgresql
+  uri: postgresql://powersync_storage:powersync_storage@postgres:5432/powersync_storage
+  sslmode: disable # local development only
+
+port: 8080 # docker-compose.yml publishes it on port 8090
+
+sync_config:
+  path: sync-config.yaml
+
+client_auth:
+  # The PowerSync Service verifies tokens against the backend API's JWKS, so the API's auth doesn't change.
+  jwks_uri: http://server:8081/.well-known/jwks.json
+  audience: ["pos-api"]
+```
+
+For production, see [Deployment Architecture](/maintenance-ops/self-hosting/deployment-architecture), and set up [compacting](/maintenance-ops/compacting-buckets).
+
+On either deployment, set up an [alert for replication errors](/maintenance-ops/production-readiness-guide#issue-alerts), and set the audience that your tokens carry. [Custom Authentication](/configuration/auth/custom) lists the required claims.
+
+## Step 3: Define the Data That Each Device Gets
+
+Each device needs the full catalog of active products, as well as any [sales that were made in its store](/resources/architecture-guides/offline-first-architecture#partial-sync) so that it can find and refund them. Use [Sync Streams](/sync/streams/overview) to define which data is synced to a device:
+
+```yaml sync-config.yaml
+config:
+  edition: 3
+
+streams:
+  # The catalog, for every device. A product taken off sale (active = false) leaves devices.
+  catalog:
+    auto_subscribe: true # every device gets this stream when it connects
+    query: SELECT * FROM products WHERE active = true
+
+  # The store's sales, from every device.
+  # Production: a store's whole sales history syncs on the first connect, and it keeps growing.
+  # Archive old sales in Postgres, or add a flag column to filter on.
+  store_sales:
+    auto_subscribe: true
+    queries:
+      - SELECT * FROM sales WHERE store_id = auth.parameter('store_id')
+      - SELECT * FROM sale_lines WHERE store_id = auth.parameter('store_id')
+```
+
+- Every table that a stream reads must be in the publication ([Step 1](#step-1-prepare-postgres-for-logical-replication)).
+- Each synced row needs an `id` column. If the table uses a different column as primary key then select it `AS id`.
+- The `active` column has type `BOOLEAN`; it syncs as 1/0 and can be matched with a boolean, such as `true`.
+- `auth.parameter('store_id')` is the `store_id` claim from the token. The Service applies filtering based on the `WHERE` clause.
+- `sale_lines` has a `store_id` column, allowing the stream to filter it directly. The scope key (`store_id` here) must be included in every table that a stream filters by it. Without that column, use a [subquery](/sync/streams/queries#using-subqueries) or a [join](/sync/streams/queries#using-joins) in the stream. See [Denormalizing the Scope Key](/sync/advanced/reducing-bucket-count#denormalizing-the-scope-key).
+
+After you change this file, restart the self-hosted Service, or [deploy the Sync Config](/configuration/powersync-service/cloud-instances#configure-your-instance) on PowerSync Cloud. The Service reprocesses the data and updates streams. The existing Sync Config keeps serving devices until that finishes. See [Update Sync Streams](/maintenance-ops/self-hosting/update-sync-streams).
+
+## Step 4: Swap the App's Reads to Local SQLite
+
+The main process reads the [local database](/resources/architecture-guides/offline-first-architecture#local-database) instead of calling the backend API, and sends the results to the screens.
+
+This guide runs PowerSync in the main process, which keeps unsent sales in a normal SQLite file, not in browser storage. If your app also runs in a browser, use the [JavaScript Web SDK](/client-sdks/reference/javascript-web) in the renderer instead.
+
+Add `@powersync/node` version 1.3.0 or later, and [`better-sqlite3`](https://www.npmjs.com/package/better-sqlite3) 13, which ships prebuilt binaries that load in Electron: `pnpm add @powersync/node better-sqlite3`. With pnpm 11, first set `better-sqlite3: false` under `allowBuilds` in `pnpm-workspace.yaml`, or the install stops with `ERR_PNPM_IGNORED_BUILDS`. Keep both packages in `dependencies`, not `devDependencies`, so that they're packaged with the app. See the [Node.js SDK](/client-sdks/reference/node) reference.
+
+### Define the Schema
+
+PowerSync syncs Postgres rows into SQLite, which means each Postgres column type has to map to a SQLite type. The mapping is listed in [Postgres Type Mapping](/sync/types#postgres-type-mapping).
+
+The [client-side schema](/architecture/client-architecture#client-side-schema-and-sqlite-database-structure) declares the local tables. PowerSync adds the `id` column, so you don't declare it:
+
+```ts src/main/schema.ts
+import { column, Schema, Table } from '@powersync/node'
+
+// Production: Postgres NUMERIC syncs as text, and a real column converts it to a floating-point number.
+// Do money arithmetic in a decimal type or integer cents.
+export const AppSchema = new Schema({
+  products: new Table({ sku: column.text, name: column.text, price: column.real }),
+  sales: new Table({
+    terminal_id: column.text,
+    sold_at: column.text,
+    total: column.real,
+    kind: column.text,
+    original_sale_id: column.text,
+  }),
+  sale_lines: new Table({ sale_id: column.text, product_id: column.text, qty: column.integer, unit_price: column.real }),
+})
+```
+
+The schema declares only what the app reads. It leaves out `active` and `store_id`, which the PowerSync Service filters on.
+
+<Tip>
+  To generate this schema from your Sync Streams, use the **Connect** button in the [PowerSync Dashboard](https://dashboard.powersync.com/), or the **Client SDK Setup** page of the [Self-Hosted Dashboard](/maintenance-ops/self-hosting/dashboard).
+</Tip>
+
+### On Startup: Open the Database and Connect
+
+The main process opens the database and calls `connect()` when the app starts. The screens show local data, so they don't wait for the connection:
+
+```ts src/main/powersync.ts
+// ...imports: api, AppSchema, and uploadSale (Step 5).
+
+// Your PowerSync Cloud instance URL, or your self-hosted Service's URL. No trailing slash.
+export const POWERSYNC_URL = 'http://localhost:8090'
+
+export function openDatabase() {
+  return new PowerSyncDatabase({
+    schema: AppSchema,
+    database: {
+      dbFilename: 'pos.db',
+      // Production: userData belongs to one OS login. On a shared PC, run the app under one login: each login
+      // has its own database, and its unsent sales upload only while that login runs the app.
+      dbLocation: app.getPath('userData'),
+      openWorker: (_url, options) => new Worker(new URL('./worker.js', import.meta.url), options),
+      initializeConnection: async (connection, isWriter) => {
+        if (!isWriter) return // the SDK opens one write connection and several read connections
+        // Write each sale to disk before the commit returns, so a power cut can't lose it.
+        await connection.execute('PRAGMA synchronous = FULL')
+        await connection.execute('PRAGMA fullfsync = ON') // macOS: also flush the drive's own cache
+      },
+    },
+  })
+}
+
+const authenticator: Authenticator = {
+  // Cached in `api`: calls the API on first use and after invalidateCredentials().
+  resolveCredentials: () => api.token(),
+  // The client SDK calls this when the token is about to expire, or when the PowerSync Service rejects it.
+  invalidateCredentials: () => api.clearToken(),
+}
+
+export function startSync(db: PowerSyncDatabase) {
+  // Production: on a first run with no network, the catalog is empty until the first sync.
+  // In the UI, show a syncing state until hasSynced is true, or until db.waitForFirstSync() resolves.
+  db.connect({ powerSyncEndpoint: POWERSYNC_URL, authenticator, upload: uploadSale })
+    .catch((e) => console.warn('PowerSync connect', e))
+}
+```
+
+A committed sale is in the SQLite file, so it's still there after an app crash or a restart. [`synchronous = FULL`](https://www.sqlite.org/pragma.html#pragma_synchronous), with `fullfsync` on macOS, means that it also survives a power cut or an operating-system crash. The cost is that each commit waits for the disk.
+
+`resolveCredentials()` gets the token from `api`, the app's API client ([`Api`](https://github.com/powersync-community/powersync-pos-postgres-electron-demo/blob/powersync-electron/app/src/main/api.ts)). See [When `resolveCredentials()` is Called](/configuration/app-backend/client-side-integration#when-resolvecredentials-is-called).
+
+Take Electron's single-instance lock before you open the database, because only one process can safely sync it. See [Multi-Process Access](/client-sdks/advanced/multi-process).
+
+```ts src/main/index.ts
+// start() opens the database, gets the terminal ID, registers the watch queries and IPC handlers,
+// calls startSync(db), and opens the window.
+if (app.requestSingleInstanceLock()) app.whenReady().then(start)
+else app.quit()
+// ...on 'second-instance', show the first instance's window.
+```
+
+### Load the PowerSync Extension in a Packaged App
+
+`@powersync/node` runs SQLite in a worker thread. The SDK's default worker works in development but fails in a packaged app, because SQLite can't load the PowerSync extension from inside the app's [ASAR archive](https://www.electronjs.org/docs/latest/tutorial/asar-archives). The app starts its own worker instead (`openWorker` above), which loads the extension from outside the archive:
+
+```ts src/main/worker.ts
+import { getPowerSyncExtensionFilename, startPowerSyncWorker } from '@powersync/node/worker.js'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+startPowerSyncWorker({
+  // electron-builder unpacks the extension next to the archive, in app.asar.unpacked.
+  extensionPath: () =>
+    join(dirname(fileURLToPath(import.meta.resolve('@powersync/node'))), getPowerSyncExtensionFilename())
+      .replace(/app\.asar(?=[\\/])/, 'app.asar.unpacked'),
+})
+```
+
+Build the worker as a second entry of the main bundle, as the repo's [`electron.vite.config.ts`](https://github.com/powersync-community/powersync-pos-postgres-electron-demo/blob/powersync-electron/app/electron.vite.config.ts) does. `better-sqlite3` already ships its binaries, so set `npmRebuild: false` in [electron-builder](https://www.electron.build), as the repo's [`electron-builder.yml`](https://github.com/powersync-community/powersync-pos-postgres-electron-demo/blob/powersync-electron/app/electron-builder.yml) does. The setting covers every native module, so leave it out if another one needs a rebuild.
+
+If you use another packager, make sure that it unpacks `@powersync/node` and `better-sqlite3` from the archive. We tested the companion repo on macOS only, so test a packaged build on your registers' operating system before you ship.
+
+### Replace the REST-Based Loads with Watch Queries
+
+The main process now [watches](/client-sdks/watch-queries) a local query and sends each result to the renderer over IPC:
+
+```ts src/main/index.ts
+// Watch queries: they re-run when a table they read changes, locally or from a sync.
+// Each query has one watcher for the life of the app.
+db.query<Product>({ sql: 'SELECT id, sku, name, price FROM products ORDER BY name' })
+  .watch().registerListener({ onData: (rows) => push('products', rows) })
+// recentSalesSql: the 20 most recent sales and refunds, in the same shape as GET /api/sales.
+db.query<Sale>({ sql: recentSalesSql })
+  .watch().registerListener({ onData: (rows) => push('sales', rows) })
+```
+
+`push()` sends a value to every open window, and keeps it for windows that open later:
+
+```ts src/main/live.ts
+const latest = new Map<string, unknown>()
+
+export function push(channel: string, value: unknown) {
+  latest.set(channel, value)
+  for (const window of BrowserWindow.getAllWindows()) window.webContents.send(channel, value)
+}
+
+ipcMain.on('subscribe', (event, channel: string) => {
+  if (latest.has(channel)) event.sender.send(channel, latest.get(channel))
+})
+```
+
+The preload script exposes one named function for each live value:
+
+```ts src/preload/index.ts
+/** A live value from the main process: the listener gets the latest one now, then every change. */
+const live = <T>(channel: string) => (listener: (value: T) => void) => {
+  const onValue = (_event: IpcRendererEvent, value: T) => listener(value)
+  ipcRenderer.on(channel, onValue)
+  ipcRenderer.send('subscribe', channel)
+  return () => {
+    ipcRenderer.off(channel, onValue)
+  }
+}
+
+const pos = {
+  onProducts: live<Product[]>('products'),
+  // ...the other named functions, such as onSales and charge.
+}
+
+contextBridge.exposeInMainWorld('pos', pos)
+```
+
+The renderer subscribes with a small hook:
+
+```tsx src/renderer/src/App.tsx
+/** Subscribes a component to a live value from the main process. */
+function useLive<T>(subscribe: (listener: (value: T) => void) => () => void, initial: T): T {
+  const [value, setValue] = useState(initial)
+  useEffect(() => subscribe(setValue), [subscribe])
+  return value
+}
+
+// In the App component:
+const products = useLive<Product[]>(pos.onProducts, [])
+```
+
+With [context isolation](https://www.electronjs.org/docs/latest/tutorial/context-isolation), the renderer gets only these named functions, never SQL or `ipcRenderer`.
+
+### Code You Remove and Add
+
+You will remove:
+
+- The `products` and `sales` IPC handlers, with `getProducts()` and `getSales()` in `Api`.
+- `load()`, `show()`, and the "Couldn't reach the server" error path.
+- The **Refresh** button.
+
+You will add the following:
+
+- The schema, `powersync.ts`, and the database worker.
+- Watch queries in the main process, and the IPC channels that carry their results.
+- The mutation uploader (as shown in [Step 5](#step-5-move-writes-to-the-upload-queue)).
+- A [sync status line](#step-7-test-offline-behavior) that allows the operator to diagnose error conditions.
+- In production you may wish to add a diagnostics view and a logger that forwards warnings and errors. See [SDK Diagnostics](/maintenance-ops/production-readiness-guide#sdk-diagnostics).
+
+<Warning>
+  If your app signs a device out or re-enrolls it, call `disconnectAndClear()` only once the upload queue is empty (the `ps_crud` query in [Step 7](#step-7-test-offline-behavior) returns 0), because it deletes unsent writes.
+</Warning>
+
+## Step 5: Move Writes to the Upload Queue
+
+Even when there is no network, it's critical that the sale is saved and reaches Postgres [exactly once](/resources/architecture-guides/offline-first-architecture#exactly-once-delivery). PowerSync records every local write in its upload queue in the same transaction as the write, so the upload queue functions as an [outbox](/resources/architecture-guides/offline-first-architecture#outbox-pattern).
+
+### Record a Sale Locally
+
+Ringing up a sale becomes one local transaction: insert the sale, then its line items. `charge()` makes no network call, so it has no network error path. The screens update through their watch queries ([read-your-writes](/resources/architecture-guides/offline-first-architecture#optimistic-ui-read-your-writes)):
+
+```ts src/main/index.ts
+/** Now, in UTC, in the format Postgres TIMESTAMPTZ syncs in, so local and synced sales sort together. */
+const nowSql = "strftime('%Y-%m-%dT%H:%M:%f', 'now') || '000Z'"
+
+/** Records the sale locally, in one transaction. The client SDK uploads it when the app is online. */
+ipcMain.handle('charge', (_event, lines: CartLine[]) =>
+  db.writeTransaction(async (tx) => {
+    const { id: saleId } = await tx.get<{ id: string }>('SELECT uuid() AS id')
+    await tx.execute(
+      `INSERT INTO sales (id, terminal_id, sold_at, total, kind) VALUES (?, ?, ${nowSql}, ?, 'sale')`,
+      [saleId, terminalId, totalCents(lines) / 100],
+    )
+    for (const l of lines) {
+      await tx.execute(
+        'INSERT INTO sale_lines (id, sale_id, product_id, qty, unit_price) VALUES (uuid(), ?, ?, ?, ?)',
+        [saleId, l.product_id, l.qty, l.unit_price],
+      )
+    }
+  }))
+```
+
+```tsx src/renderer/src/App.tsx
+// Production: catch a failed local write and tell the cashier the sale wasn't saved.
+async function charge() {
+  // ...disable the buttons during the write.
+  try {
+    await pos.charge(toLines(cart))
+    setCart([]) // after the commit, so a failed write keeps the cart
+  } finally {
+    // ...enable the buttons.
+  }
+}
+```
+
+Because the device creates each ID before the upload, every retry targets the same row. See [Client ID](/sync/advanced/client-id) and [Idempotency Key](/resources/architecture-guides/offline-first-architecture#idempotency-key).
+
+A refund is one `INSERT` into `sales` with `kind = 'refund'`. The refund row contains `original_sale_id` and the refunded total. A device is able to refund a sale that hasn't uploaded yet, because the device created the ID for the sale, and the upload queue sends the sale before its refund. See [Make Sales Append-Only](/resources/architecture-guides/offline-first-pos#4-make-sales-append-only).
+
+### Upload Through the Existing API
+
+The client SDK calls the mutation uploader when the upload queue has writes and the app is online. Each call posts one sale and its lines to the existing endpoint.
+
+`getNextCrudTransaction()` returns the oldest transaction in the upload queue. The example only inserts rows, so the transaction's `crud` array has one entry for each inserted row: the table name, the row's `id`, and the values of its other non-null columns in `opData`. Updates and deletes arrive as `PATCH` and `DELETE` entries (see [Write Operations](/handling-writes/write-path/concepts#write-operations)).
+
+```ts src/main/uploader.ts
+const money = (v: number) => v.toFixed(2)
+
+export const uploadSale: MutationUploader = async ({ database }) => {
+  const tx = await database.getNextCrudTransaction()
+  if (!tx) return
+  const saleEntry = tx.crud.find((e) => e.table === 'sales')! // each transaction inserts one sale or refund
+  const sale = saleEntry.opData!
+  try {
+    await api.postSale({
+      id: saleEntry.id,
+      kind: sale.kind,
+      sold_at: sale.sold_at,
+      total: money(sale.total),
+      original_sale_id: sale.original_sale_id ?? null,
+      lines: tx.crud
+        .filter((e) => e.table === 'sale_lines')
+        .map((l) => ({ id: l.id, product_id: l.opData!.product_id, qty: l.opData!.qty, unit_price: money(l.opData!.unit_price) })),
+    })
+  } catch (e) {
+    // Network errors, timeouts, no token, a response that isn't from the backend API, 401, 408, 429 and 5xx:
+    // throw, so the transaction stays queued and the client SDK retries it.
+    if (!(e instanceof ApiError) || e.status === 401 || e.status === 408 || e.status === 429 || e.status >= 500) throw e
+    // Any other 4xx from the API: rejected and removed from the queue. Show it, then complete.
+    // Production: keep rejected writes (a local-only table, or a dead-letter table on the server) so none is lost silently.
+    // Production: the banner shows only the latest rejection, and a restart clears it. Show every rejected write that you keep.
+    push('rejection', `${sale.kind === 'refund' ? 'Refund' : 'Sale'} not saved. ${e.message}`)
+  }
+  // Production: complete() also removes any entry in the transaction that wasn't sent. Send or reject each one before this line.
+  await tx.complete()
+}
+```
+
+A proxy or a captive portal can respond in place of the backend API, so `Api` and the mutation uploader check where each response comes from:
+
+| Response | What happens to the sale |
+| --- | --- |
+| 2xx with an `id` in the body | Uploaded, and removed from the queue. `Api` checks only that an `id` is present, because a proxy's page has none. |
+| 401, from any sender | `Api` fetches a new token and retries once. After a second 401, the sale stays queued. |
+| Any other 4xx with the backend API's own `error` text, except 408 and 429 | Rejected, and removed from the queue. |
+| Anything else, such as a 5xx, a timeout, a proxy's page, or a failed token request | Stays queued, and the client SDK retries the upload. |
+
+The renderer shows a rejection in a banner. The client SDK then removes the rejected sale from the device too, so the app must keep a copy. [Before you ship](#business-rules-stay-in-the-backend-api) says where.
+
+We want to avoid a floating-point value reaching Postgres, since this may lead to loss of precision. The `opData` holds a JavaScript number to represent a column with type `real`. The mutation uploader converts this using `toFixed(2)`, so that it can upload a string value that the backend API passes to the `NUMERIC` column. An invalid value (such as one that doesn't parse) gets a 400: the sale is rejected, and the app must keep it.
+
+The mutation uploader handles each response as we describe in [Use Your Existing API](/handling-writes/write-path/existing-api). The companion repo has one write endpoint. If your app has several endpoints, you need to route each table or operation to the appropriate endpoint in your mutation uploader. As an alternative, you can send all transactions to a single endpoint in the backend API and route the writes in the backend, as the [Reference Write Implementation](/handling-writes/write-path/reference-write-implementation) does.
+
+The client SDK runs the upload loop from `connect()` and retries uploads that throw. If the app isn't connected to the PowerSync Service when a retry is due, uploads resume when it reconnects or records another sale. The client SDK uploads only while the app is running. On macOS, the example app keeps running and uploading after its last window closes. On Windows and Linux, closing the last window quits the app, and queued sales upload the next time it starts. See [When `uploadData()` is Called](/configuration/app-backend/client-side-integration#when-uploaddata-is-called) (`uploadData()` is the mutation uploader's name in the older connector API).
+
+### Change One Endpoint in the Backend API
+
+Update `POST /api/sales` so that in addition to the existing fields, it accepts `id` and `sold_at`, as well as `id` for a sale line. Uploads may be retried if the API request fails, so this endpoint has to be able to accept repeated requests with the same data.
+
+```ts server/src/index.ts
+app.post('/api/sales', requireAuth, async (req, res) => {
+  const { id, sold_at, kind = 'sale', total, original_sale_id, lines = [] } = req.body;
+  const { terminalId, storeId } = res.locals.auth as Auth;
+  // Production: validate the request (kind, lines, quantities, and a refund's total against the sale).
+  // Production: the device's clock can be wrong. Also store the time the API received the sale, and flag a
+  // sold_at that looks wrong. Don't reject the sale: an offline sale can arrive days later.
+  const soldAt = time(sold_at);
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    // A repeat of a sale that's already in Postgres gets 200 before any business rule runs.
+    // Production: if the existing sale belongs to another store or terminal, this one was never stored.
+    // Return 400 instead, so that the app can keep it as a rejected write.
+    if (id && (await client.query('SELECT 1 FROM sales WHERE id = $1', [id])).rowCount) {
+      await client.query('ROLLBACK');
+      res.json({ id });
+      return;
+    }
+    if (kind === 'refund') {
+      // FOR UPDATE locks the original sale, so a second refund waits here instead of also passing the check.
+      const original = await client.query(
+        "SELECT id FROM sales WHERE id = $1 AND store_id = $2 AND kind = 'sale' FOR UPDATE", [original_sale_id, storeId]);
+      // ...no such sale in this store: roll back, and return 404.
+      const refunds = await client.query(
+        'SELECT 1 FROM sales WHERE original_sale_id = $1 AND id IS DISTINCT FROM $2 LIMIT 1', [original_sale_id, id ?? null]);
+      if (refunds.rowCount) {
+        await client.query('ROLLBACK');
+        res.status(409).json({ error: 'This sale was already refunded.' });
+        return;
+      }
+    }
+    // money(), like time() above, answers 400 for a value that doesn't parse.
+    const { rows: [sale] } = await client.query(
+      `INSERT INTO sales (id, store_id, terminal_id, sold_at, total, kind, original_sale_id)
+       VALUES (COALESCE($1, gen_random_uuid()), $2, $3, COALESCE($4, now()), $5, $6, $7) RETURNING id`,
+      [id ?? null, storeId, terminalId, soldAt, money(total), kind, original_sale_id ?? null],
+    );
+    // ...insert each line the same way.
+    await client.query('COMMIT');
+    res.status(201).json({ id: sale.id });
+  } catch (e: any) {
+    await client.query('ROLLBACK');
+    if (e.code === '23505') { // unique_violation
+      // A concurrent copy of this request inserted the same sale first. If not, a line's ID is already taken.
+      if (id && (await client.query('SELECT 1 FROM sales WHERE id = $1', [id])).rowCount) {
+        res.json({ id });
+        return;
+      }
+      throw badRequest('A line ID is already in use.');
+    }
+    // Class 22, data exception: a value that Postgres can't store, such as an invalid UUID.
+    if (e.code?.startsWith('22')) throw badRequest(e.message);
+    throw e;
+  } finally {
+    // ...release the client.
+  }
+});
+```
+
+Implementation notes:
+
+- `ON CONFLICT DO UPDATE` with the device's ID could overwrite an existing record. A plain `INSERT` fails on a duplicate key.
+- Two concurrent retries of the same request can both miss the check for an existing sale. The second then fails with a duplicate key error, and the endpoint returns 200, because the first copy already stored the sale. Postgres aborts the transaction on the error, so the endpoint rolls back before it checks for the sale. The refund check skips the request's own ID, so a copy that commits between the two checks doesn't get a 409.
+- Return a 4xx only for errors a retry won't fix, so they don't block the upload queue. The write is then rejected, and the app must keep it. The example returns 400 for values that Postgres can't store (SQLSTATE class 22).
+- Other database errors stay 500, which keeps the write and blocks the writes behind it until someone fixes the cause. That includes every constraint violation except a duplicate key (SQLSTATE class 23), such as a missing parent row if your tables have foreign keys. Alert on a queue that keeps growing. See [Blocked Transactions](/handling-writes/write-path/concepts#blocked-transactions).
+
+The old endpoint ignores the device's ID, so each retry would store a duplicate sale. To avoid this problem, you need to deploy this endpoint change before updating any devices to the new app. Old app versions keep working, because the endpoint generates an ID for a request that has none.
+
+### Business Rules Stay in the Backend API
+
+Check your other business rules in the same order: return 200 for a repeat, then check the rule, then return a 4xx with a message that the app shows.
+
+Many POS apps block refunds while offline. Allowing them is a design choice you must make. If your app allows them, the backend API must reject a second refund of the same sale. A second refund receives a 409 response and a banner informs the cashier that the refund was rejected. In production, you should record the rejected refund for a supervisor to review. See [Write Down Your Conflict Rules](/resources/architecture-guides/offline-first-pos#9-write-down-your-conflict-rules).
+
+<Columns cols={2}>
+  <Frame caption="Before: the second refund rejected while online.">
+    ![Baseline register window with the error banner "This sale was already refunded."](/images/migration-guides/postgres-electron/before-refund-409.png)
+  </Frame>
+
+  <Frame caption="After: refunded offline, then rejected on upload.">
+    ![Register window with the banner "Refund not saved. This sale was already refunded."](/images/migration-guides/postgres-electron/after-rejected-banner.png)
+  </Frame>
+</Columns>
+
+<Warning>
+  **Before you ship**: There are a number of recommended production hardening steps to take. The companion repo marks these with `// Production:` comments.
+
+  The most important ones are:
+
+  - Rejected writes are lost: the mutation uploader removes a rejected operation from the queue, and the client SDK removes it from the device. Keep rejected writes in a [local-only table](/client-sdks/advanced/local-only-usage#local-only-tables), or have the backend API record them in a dead-letter queue that syncs back to the device.
+  - If an ID is reused by another device or store, the endpoint returns 200, since this looks like a repeated API request. Since the request isn't retried, the new write is lost. The backend should check who owns the existing row, and return 400. The write is then rejected, so keep it like any other rejected write.
+  - The device clock is used to determine `sold_at`, and it can be wrong. The backend API should accept the sale, also store the time it received it, and flag a `sold_at` that looks wrong. Don't reject the sale: an offline sale can arrive days later.
+</Warning>
+
+## Step 6: Back-Office Price Changes Show Without a Refresh
+
+The back office still writes directly to Postgres. Change a price there, and the new price appears in the app within seconds of the update, without a refresh.
+
+If a device has sales in its upload queue, the client SDK applies downloaded changes only after those sales upload. See [Consistency](/architecture/consistency). Until a device reconnects and its queued sales upload, it keeps selling at the old price.
+
+## Step 7: Test Offline Behavior
+
+To test offline behavior, stop the backend API and PowerSync Service containers: `docker compose stop server powersync`. With PowerSync Cloud, stop the backend API and disconnect the computer from the network. The app keeps working, because its data is in the local SQLite database and its page loads from the computer.
+
+The example app's [status line](/resources/architecture-guides/offline-first-pos#11-make-sync-status-visible-per-pos-device-and-per-store) shows "Offline.", "Changes pending.", or both. The main process reads `connected` from the database's status listener. It watches the upload queue's table, `ps_crud`, with `SELECT EXISTS (SELECT 1 FROM ps_crud) AS pending` to detect writes waiting for upload. If "Changes pending." stays on screen without "Offline.", that means uploads are failing. Usually this means that the backend API is down, or that it keeps returning an error for the first sale in the queue.
+
+<Columns cols={2}>
+  <Frame caption="Before: ringing up a sale with no network shows an error.">
+    ![Baseline register window with the error banner "Couldn't reach the server"](/images/migration-guides/postgres-electron/before-offline-charge.png)
+  </Frame>
+
+  <Frame caption="After: the sale is saved and queued for upload.">
+    ![Register window with the new sale at the top and the line "Offline. Changes pending."](/images/migration-guides/postgres-electron/after-offline-sale.png)
+  </Frame>
+</Columns>
+
+The upload queue is stored in the local SQLite database. This means that it will persist through a crash or a restart of the app. For power loss, see [On Startup](#on-startup-open-the-database-and-connect).
+
+You can verify this behavior by force-quitting and reopening the app while the backend API is offline. Check that the queued sales are still visible and that they upload once the backend API and the Service are available.
+
+<Warning>
+  When the app starts, `resolveCredentials()` is called to obtain an auth token from the token endpoint. If the backend API is down, the app can't obtain a token which means that it can't connect to the PowerSync Service, blocking the sync, although local reads and writes still work. Uploads wait too, because the backend API is down. To keep downloads running through an API outage, store the last token, encrypted with Electron's [`safeStorage`](https://www.electronjs.org/docs/latest/api/safe-storage), and return it from `resolveCredentials()` for as long as it is valid.
+</Warning>
+
+## Schema Changes
+
+In Postgres, a new nullable column needs no change to the replication setup.
+
+For example, when adding a discount:
+
+1. Run `ALTER TABLE sale_lines ADD COLUMN discount NUMERIC(10,2)`. The stream's `SELECT *` includes the new column. An existing row syncs with it the next time that row changes.
+2. If the app writes the field, add it to the API endpoint, and deploy that first. The old endpoint ignores an unknown field, and the value is lost with no error.
+3. Add `discount: column.real` to the client-side schema. If the app writes the field, also send it in the mutation uploader: a field that isn't in the payload never reaches Postgres.
+
+For other changes (such as dropping or renaming columns), see [Postgres Specifics](/maintenance-ops/implementing-schema-changes#postgres-specifics).
+
+## Next Steps
+
+<CardGroup cols={2}>
+  <Card title="Offline-First Fundamentals" icon="book" href="/resources/architecture-guides/offline-first-architecture">
+    The terms and patterns behind this guide.
+  </Card>
+
+  <Card title="POS Architecture" icon="store" href="/resources/architecture-guides/offline-first-pos">
+    Conflict rules, price snapshots, and sync status for each POS device.
+  </Card>
+</CardGroup>

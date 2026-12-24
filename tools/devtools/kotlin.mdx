@@ -1,0 +1,278 @@
+---
+title: "PowerSync DevTools for Kotlin"
+description: "Serve PowerSync DevTools from your Android, iOS, or desktop app and open it in a browser on your computer."
+sidebarTitle: "Kotlin"
+---
+
+Android Studio and Xcode have no DevTools panel that PowerSync can add to. Thus, your app serves DevTools itself. A small server in your app listens on the loopback address of the device, and you open DevTools in a browser on your computer.
+
+DevTools is for development. It starts in any build that calls it, so make sure that your production build does not. This page shows how to do that on each platform.
+
+{/* TODO: set the first SDK version that includes PowerSyncDevTools. */}
+
+## Requirements
+
+- PowerSync Kotlin SDK X.Y.Z or later.
+- One of these:
+  - An Android app on an emulator, or on a device that is connected to your computer with a USB cable. Read [Android](#android).
+  - An app on the iOS simulator, a macOS app, or an app on an iPhone or iPad that is connected to your Mac with a USB cable. For a physical device, read [Physical Apple Devices](#physical-apple-devices).
+  - A desktop app on the JVM.
+- Internet access on your computer. The DevTools page loads its code from the PowerSync website.
+
+DevTools is not available for Kotlin apps that run in a browser, or on a physical Apple Watch.
+
+## Set Up DevTools
+
+<Steps>
+  <Step title="Add the library">
+    Add `com.powersync:devtools` to your app.
+
+    In an Android app module, add it to debug builds only, so that your release build does not contain it:
+
+    ```kotlin
+    dependencies {
+        debugImplementation("com.powersync:devtools:$powersyncVersion")
+    }
+    ```
+
+    Release builds then cannot use DevTools. Call it from the debug source set, `src/debug`, and give the release source set, `src/release`, a function with the same name that does nothing:
+
+    ```kotlin
+    // src/debug/kotlin/com/example/DevTools.kt
+    suspend fun CoroutineScope.startDevTools(database: PowerSyncDatabase) {
+        launchPowerSyncDevTools(database, port = 4723)
+    }
+    
+    // src/release/kotlin/com/example/DevTools.kt
+    suspend fun CoroutineScope.startDevTools(database: PowerSyncDatabase) {}
+    ```
+
+    Your code in `src/main` then calls `startDevTools(database)` in both builds.
+
+    In a Kotlin Multiplatform module, add `devtools` to the source sets of the targets that use it. For example, for iOS:
+
+    ```kotlin
+    kotlin {
+        sourceSets {
+            iosMain.dependencies {
+                implementation("com.powersync:devtools:$powersyncVersion")
+            }
+        }
+    }
+    ```
+
+    Apple targets have no debug-only dependencies. In `iosMain`, check for a debug build before you start DevTools:
+
+    ```kotlin
+    @OptIn(ExperimentalNativeApi::class)
+    fun CoroutineScope.startDevTools(database: PowerSyncDatabase) {
+        if (Platform.isDebugBinary) {
+            launch { launchPowerSyncDevTools(database) }
+        }
+    }
+    ```
+
+    <Warning>
+      Do not add `devtools` to `commonMain` or `androidMain`. Your Android release build then contains the library, and DevTools runs in it if your code starts it. Add `devtools` to your Android app module as shown above.
+    </Warning>
+  </Step>
+  <Step title="Start DevTools">
+    After you create the database, call `launchPowerSyncDevTools` in a coroutine scope. It is a `suspend` function. It returns when the server is running, and the server runs until the scope is cancelled.
+
+    ```kotlin
+    import com.powersync.devtools.launchPowerSyncDevTools
+    
+    lifecycleScope.launch {
+        launchPowerSyncDevTools(database)
+    }
+    ```
+
+    In a Compose app, you can start DevTools in a `LaunchedEffect`. The server stops when the composable leaves the composition:
+
+    ```kotlin
+    LaunchedEffect(database) {
+        launchPowerSyncDevTools(database)
+    }
+    ```
+
+    On the JVM, add your own check so that only development builds of your desktop app start DevTools.
+  </Step>
+  <Step title="Optional: Enable diagnostics when you connect">
+    To show the total number of operations for each bucket in the **Buckets** tab, set `diagnostics` to `true` when you connect:
+
+    ```kotlin
+    database.connect(
+        ...
+        options = SyncOptions(diagnostics = true),
+    )
+    ```
+  </Step>
+  <Step title="Open the link">
+    Run your app. It writes a link to its console output:
+
+    ```text
+    PowerSync DevTools: http://127.0.0.1:52811/#token=3f9c…
+    ```
+
+    | Platform | Where to find the link |
+    | --- | --- |
+    | Android | Logcat in Android Studio. Search for `PowerSync DevTools`. |
+    | Apple platforms | The Xcode console. |
+    | JVM | The standard output of your app. |
+
+    On Android, first [forward the port](#android). Then open the link in a browser on your computer. Safari, Chrome, and Firefox work. By default, the port and the token change each time that your app starts, so open the new link after each start.
+  </Step>
+</Steps>
+
+<Frame caption="PowerSync DevTools in a browser on the computer, for the Android demo app on the Android emulator.">
+  ![The Android demo app on the emulator next to a browser that shows PowerSync DevTools on the Sync Status tab](/images/tools/devtools-kotlin.png)
+</Frame>
+
+To learn what each tab shows, read [Using DevTools](/tools/devtools/using-devtools).
+
+## Options
+
+Pass options to `launchPowerSyncDevTools`: `launchPowerSyncDevTools(database, port = 4723)`.
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `port` | `0`, a random free port | The port that DevTools listens on. Set a fixed port to keep the same address for an agent or for port forwarding. On Android, you must set a fixed port. If the port is in use, `launchPowerSyncDevTools` throws an exception. |
+| `token` | A random token | The token that each request must send. Set a fixed token so that a coding agent's configuration keeps working after your app starts again. By default, the token changes each time that your app starts. Use at least 16 letters and digits. Otherwise, `launchPowerSyncDevTools` throws an `IllegalArgumentException`. |
+| `pageBaseUrl` | The PowerSync website | The address that the DevTools page loads its code from. Change it only to test a different build of the page. |
+
+## Return Value
+
+`launchPowerSyncDevTools` returns a `DevToolsCredentials` object with these properties:
+
+| Property | Description |
+| --- | --- |
+| `url` | The link to open, with the token. |
+| `mcpUrl` | The address of the MCP endpoint for coding agents. |
+| `token` | The token that each request must send. |
+
+To stop the server, cancel the scope that you started it in.
+
+## Android
+
+On Android, DevTools listens on the loopback address of the emulator or the device. Your computer cannot reach this address directly. Use `adb forward` to forward a port on your computer to the app. This applies to the emulator and to physical devices.
+
+Your app must have the `android.permission.INTERNET` permission.
+
+<Steps>
+  <Step title="Set a fixed port">
+    Pass a fixed `port`, so that the forwarded port stays the same each time that your app starts:
+
+    ```kotlin
+    launchPowerSyncDevTools(database, port = 4723)
+    ```
+  </Step>
+  <Step title="Connect the device">
+    Start the emulator, or connect the device to your computer with a USB cable. On a physical device, turn on USB debugging in **Developer options**. If the device asks whether to allow USB debugging from your computer, tap **Allow**.
+  </Step>
+  <Step title="Forward the port">
+    Run `adb forward` on your computer:
+
+    ```bash
+    adb forward tcp:4723 tcp:4723
+    ```
+
+    The forward stays active until the emulator or the device disconnects. If more than one device is connected, select one with `-s`. To list the devices, run `adb devices`.
+  </Step>
+  <Step title="Open the link">
+    Run your app, and open the link from Logcat in a browser on your computer. The link uses `127.0.0.1`, which `adb` forwards to the app.
+  </Step>
+</Steps>
+
+## Agent Tools
+
+The server also serves the [agent tools](/tools/devtools/agent-tools) as an MCP endpoint. The console output shows the endpoint and the token:
+
+```text
+PowerSync DevTools MCP: http://127.0.0.1:52811/__mcp (header Authorization: Bearer 3f9c…)
+```
+
+Each request must send the token in the `Authorization` header. For example, to add the endpoint to Claude Code:
+
+```bash
+claude mcp add --transport http powersync-devtools http://127.0.0.1:4723/__mcp --header "Authorization: Bearer <token>"
+```
+
+By default, the port and the token change each time that your app starts. To keep the agent configuration working, set a fixed `port` and a fixed `token`. Keep the token out of your source code. For example, on Android, read the token from `local.properties`, which is not in version control:
+
+```kotlin
+android {
+    buildFeatures { buildConfig = true }
+    defaultConfig {
+        val localProperties = Properties().apply {
+            rootProject.file("local.properties").takeIf { it.exists() }?.inputStream()?.use { load(it) }
+        }
+        buildConfigField("String", "POWERSYNC_DEVTOOLS_TOKEN", "\"${localProperties.getProperty("POWERSYNC_DEVTOOLS_TOKEN", "")}\"")
+    }
+}
+```
+
+```kotlin
+launchPowerSyncDevTools(
+    database,
+    port = 4723,
+    token = BuildConfig.POWERSYNC_DEVTOOLS_TOKEN.ifEmpty { null },
+)
+```
+
+If the property is not set, `token` is `null` and DevTools uses a random token.
+
+The Kotlin endpoint is different from the [MCP endpoint](/tools/devtools/agent-tools#mcp-endpoint) of the JavaScript hosts:
+
+- The tools take named arguments: `powersync_query` takes `sql` and `params`, and `powersync_action` takes `action` and `args`.
+- There is no `powersync_sources` tool. The endpoint serves one database.
+- `powersync_info` returns the user ID, not the JWT.
+
+## Physical Apple Devices
+
+On an iPhone or iPad, DevTools listens on the loopback address of the device. Your Mac cannot reach this address directly. Use `iproxy` to forward a port on your Mac to the device over a USB cable.
+
+<Steps>
+  <Step title="Install iproxy">
+    `iproxy` is part of `libimobiledevice`:
+
+    ```bash
+    brew install libimobiledevice
+    ```
+  </Step>
+  <Step title="Set a fixed port">
+    Pass a fixed `port`, so that the forwarded port stays the same each time that your app starts:
+
+    ```kotlin
+    launchPowerSyncDevTools(database, port = 4723)
+    ```
+  </Step>
+  <Step title="Connect the device with a USB cable">
+    Connect the device to your Mac with a USB cable, and unlock it. If the device asks whether to trust your Mac, tap **Trust**.
+
+    `iproxy` forwards over USB only. If Xcode connects to the device over Wi-Fi, connect the cable as well.
+  </Step>
+  <Step title="Forward the port">
+    Run your app on the device. Then run `iproxy` on your Mac, and keep it running:
+
+    ```bash
+    iproxy 4723:4723
+    ```
+  </Step>
+  <Step title="Open the link">
+    Open the link from the Xcode console in a browser on your Mac. The link uses `127.0.0.1`, which `iproxy` forwards to the device.
+  </Step>
+</Steps>
+
+## Troubleshooting
+
+**The page shows "PowerSync DevTools could not load its page".** Your computer cannot reach the PowerSync website. Check your internet connection.
+
+**The browser cannot connect to an Android app.** Make sure that you ran `adb forward` with the same port as your app, and that the emulator or the device is still connected. To show the active forwards, run `adb forward --list`. Also make sure that you installed a debug build that starts DevTools.
+
+**The browser cannot connect to a physical Apple device.** Make sure that `iproxy` is running, that it uses the same port as your app, and that the device is connected with a USB cable. To list the devices that `iproxy` can use, run `idevice_id -l`. If the list is empty, connect the cable, unlock the device, and tap **Trust**.
+
+**Requests fail with "Missing or wrong DevTools token".** Your app started again, so the token changed. Open the new link from the console output, or set a fixed [`token`](#options).
+
+**`launchPowerSyncDevTools` throws because the port is in use.** Another server listens on the port. For example, when Android recreates an activity, the server of the previous activity can still be running for a short time. Catch the exception, or start DevTools in code that runs once for each app process, for example where you create the database.
+
+**The Logs tab is empty.** The **Logs** tab shows the log lines of the SDK that pass the minimum severity of your logger. On Android, the default logger shows `Warn` and above only. To see more, give the database a [logger](/client-sdks/reference/kotlin#configure-logging) with a lower minimum severity.

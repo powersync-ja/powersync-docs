@@ -24,13 +24,24 @@ Example output:
 
 In some cases, a replication slot may remain without being used. In this case, the slot prevents Postgres from deleting older WAL entries. For example, this happens when a PowerSync instance has been deprovisioned.
 
-Keeping unused slots alive prevents WAL cleanup, which can lead to excessive disk usage. If a slot is no longer needed, it should be dropped.
+Keeping unused slots alive prevents WAL cleanup, which can lead to excessive disk usage. If a slot is no longer needed, drop it.
 
-Inactive slots can be dropped using:
+### Dropping Unused Slots
 
-```bash
-select slot_name, pg_drop_replication_slot(slot_name) from pg_replication_slots where active = false;
-```
+1. List the inactive slots that PowerSync created:
+   ```sql
+   select slot_name, pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)) as lag from pg_replication_slots where active = false and slot_name like 'powersync\_%';
+   ```
+   If you self-host and set [`slot_name_prefix`](/configuration/powersync-service/self-hosted-instances#param-slot-name-prefix), use that prefix instead of `powersync_`.
+2. Check that no PowerSync instance still needs the slot. The slot of an instance that is stopped or temporarily disconnected is also inactive. If you drop that slot, the instance has to replicate all its data again.
+3. Drop each unused slot by name:
+   ```sql
+   select pg_drop_replication_slot('powersync_1_c3c8cf21');
+   ```
+
+<Warning>
+  Do not drop every slot where `active = false`. Other tools, such as Supabase Realtime, read replicas, and change data capture pipelines, also use replication slots. Dropping their slots can break them.
+</Warning>
 
 Postgres prevents active slots from being dropped. If an active slot is somehow dropped while a PowerSync instance is disconnected, PowerSync will automatically recreate the slot when it reconnects and restart replication.
 

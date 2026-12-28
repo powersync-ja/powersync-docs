@@ -112,6 +112,33 @@ await db.Execute(
   **Best practice**: Use UUIDs when inserting new rows on the client side. UUIDs can be generated offline/locally, allowing for unique identification of records created in the client database before they are synced to the server. See [Client ID](/sync/advanced/client-id) for more details.
 </Note>
 
+## Insert or Update a Row
+
+By default, the tables in your client-side schema are [SQLite views](/client-sdks/advanced/performance-optimization#managed-views-vs-managed-tables). SQLite does not support `INSERT ... ON CONFLICT` on views, so these statements fail with `cannot UPSERT a view`. This also applies to ORM methods that generate `ON CONFLICT`, such as `onConflictDoUpdate()` in Drizzle.
+
+Instead, check whether the row exists, then update or insert it in the same transaction:
+
+```typescript
+await db.writeTransaction(async (tx) => {
+  const existing = await tx.getOptional('SELECT id FROM todos WHERE id = ?', [todoId]);
+  if (existing) {
+    await tx.execute('UPDATE todos SET description = ? WHERE id = ?', [description, todoId]);
+  } else {
+    await tx.execute(
+      'INSERT INTO todos (id, created_at, list_id, description) VALUES (?, date(), ?, ?)',
+      [todoId, listId, description]
+    );
+  }
+});
+```
+
+These alternatives run on views, but they behave differently from an upsert:
+
+- `INSERT OR REPLACE` replaces the whole row. Columns that you leave out become `NULL` in the local database. Use it only when you provide a value for every column.
+- `INSERT OR IGNORE` keeps the existing local row, but still adds a `PUT` operation with the ignored values to the upload queue. Your backend can then apply values that the local database ignored.
+
+If you need `ON CONFLICT`, use a [raw table](/client-sdks/advanced/raw-tables).
+
 ## ORM Support
 
 PowerSync integrates with popular ORM libraries, which provide type safety and additional tooling. Using an ORM is often preferable to writing raw SQL queries, especially for common operations.

@@ -70,14 +70,13 @@ async function prepareDatabase (storeId: string) {
 
   await powersync.connect(connector);
   await powersync.waitForFirstSync();
+  await powersync.disconnect();
 
-  const result = await powersync.execute("DELETE FROM ps_kv WHERE key = ?", ["client_id"]);
-  const vacuumResult = await powersync.execute(`VACUUM INTO ${backupPath}`);
+  await powersync.execute("DELETE FROM ps_kv WHERE key = ?", ["client_id"]);
+  await powersync.execute("VACUUM INTO ?", [backupPath]);
+  await powersync.close();
 
   await uploadFile(storeId, `${storeId}.sqlite`, backupPath);
-
-  await powersync.close();
-  await powersync.disconnect();
 }
 ```
 
@@ -149,15 +148,15 @@ export const configureDatabase = async (storeId: string) => {
 
   // Call init() first, this will ensure the database is initialized, but not connected to the PowerSync instance.
   await powersync.init();
-  // Insert a new `client_id` key into the `ps_kv` table to avoid conflicts when the client connects to the PowerSync instance.
-  await powersync.execute("INSERT INTO ps_kv (key, value) VALUES (?, ?)", ["client_id", "1234567890"]);
+  // Give this device its own `client_id`. `OR IGNORE` keeps the existing value on later app starts.
+  await powersync.execute("INSERT OR IGNORE INTO ps_kv (key, value) VALUES ('client_id', uuid())");
   // Connect to the PowerSync instance.
   await powersync.connect(connector);
 }
 ```
 
 <Tip>
-  It's important that you insert a new `client_id` key into the `ps_kv` table to avoid conflicts when the client connects to the PowerSync instance.
+  Each device needs a unique `client_id`. Do not use a fixed value, because every device that downloads the file would then share one ID.
 </Tip>
 
 At this point the client would connect to the PowerSync instance and sync the data from where the pre-seeded snapshot was created, bypassing the initial sync process.

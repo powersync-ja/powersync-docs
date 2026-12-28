@@ -33,7 +33,7 @@ Each entry in `transaction.crud` has these fields:
 
 ```typescript
 interface CrudEntry {
-  clientId: number;                      // Auto-incrementing client ID
+  clientId: number;                      // ID of this queued operation
   id: string;                            // ID of the changed row
   op: UpdateType;                        // 'PUT' | 'PATCH' | 'DELETE'
   table: string;                         // Table name
@@ -110,6 +110,22 @@ async function uploadData({ database }) {
 
 The following examples show the core logic of each conflict resolution strategy. Client-side code is written for React/Web, backend examples use Node.js, and database queries target Postgres. Treat them as reference implementations: focus on the underlying patterns and adapt them to your stack and requirements.
 
+### Update Only the Changed Columns
+
+A `PATCH` operation contains only the columns that changed. If your backend writes a fixed list of columns, it overwrites every column missing from `opData` with `NULL`. Several write endpoints below use this helper to update only the columns that the client sent:
+
+```javascript
+// Returns SET assignments and values for the allowed columns present in opData.
+// The allowlist matters because column names become part of the SQL text.
+function buildAssignments(opData, allowedColumns) {
+  const columns = Object.keys(opData).filter((column) => allowedColumns.includes(column));
+  return {
+    assignments: columns.map((column, index) => `${column} = $${index + 1}`),
+    values: columns.map((column) => opData[column])
+  };
+}
+```
+
 ---
 
 ## Strategy 1: Timestamp-Based Detection
@@ -147,6 +163,17 @@ CREATE TRIGGER tasks_modified_at
   EXECUTE FUNCTION update_modified_at();
 ```
 
+### Client Updates
+
+Set `modified_at` in every update. Otherwise the operation does not contain a timestamp, and your backend cannot detect a conflict:
+
+```typescript
+await powerSync.execute(
+  'UPDATE tasks SET status = ?, modified_at = ? WHERE id = ?',
+  ['done', new Date().toISOString(), taskId]
+);
+```
+
 ### Backend Conflict Detection
 
 **Write endpoint (Node.js):**
@@ -155,7 +182,12 @@ CREATE TRIGGER tasks_modified_at
 async function handleUpdate(operation, userId) {
   const { id, opData } = operation;
   const clientModifiedAt = opData.modified_at;
-  
+
+  // Without a timestamp, the comparison below never finds a conflict
+  if (!clientModifiedAt) {
+    return { conflict: 'missing_timestamp' };
+  }
+
   // Get current server state
   const result = await db.query(
     'SELECT * FROM tasks WHERE id = $1',
@@ -181,10 +213,13 @@ async function handleUpdate(operation, userId) {
   }
   
   // No conflict - apply update
-  await db.query(
-    'UPDATE tasks SET title = $1, status = $2 WHERE id = $3',
-    [opData.title, opData.status, id]
-  );
+  const { assignments, values } = buildAssignments(opData, ['title', 'status']);
+  if (assignments.length > 0) {
+    await db.query(
+      `UPDATE tasks SET ${assignments.join(', ')} WHERE id = $${values.length + 1}`,
+      [...values, id]
+    );
+  }
   
   return { success: true };
 }
@@ -193,6 +228,10 @@ async function handleUpdate(operation, userId) {
 <Warning>
   If clients write timestamps instead of letting the database generate them, make sure all clients use the same timezone as the server. For critical data, use sequence numbers instead.
 </Warning>
+
+<Note>
+  If a user edits the same row more than once before the changes upload, your backend applies the first edit and rejects the others. Applying the first edit sets `modified_at` to the current server time, which is later than the timestamps of the remaining edits.
+</Note>
 
 ---
 
@@ -216,14 +255,30 @@ CREATE TABLE documents (
 );
 ```
 
+### Client Schema
+
+The client does not change `version`, so a `PATCH` operation does not contain it. Use `trackPrevious` to include the version that the client last saw in `previousValues`:
+
+```typescript
+const documents = new Table(
+  {
+    content: column.text,
+    version: column.integer
+  },
+  {
+    trackPrevious: { columns: ['version'] }
+  }
+);
+```
+
 ### Backend Conflict Detection
 
 **Write endpoint (Node.js):**
 
 ```javascript
 async function handleUpdateWithVersion(operation) {
-  const { id, opData } = operation;
-  const clientVersion = opData.version;
+  const { id, opData, previousValues } = operation;
+  const clientVersion = previousValues?.version;
   
   const result = await db.query(
     'SELECT version FROM documents WHERE id = $1',
@@ -234,7 +289,8 @@ async function handleUpdateWithVersion(operation) {
     return { conflict: 'row_deleted' };
   }
   
-  const serverVersion = result.rows[0].version;
+  // node-postgres returns BIGINT columns as strings
+  const serverVersion = Number(result.rows[0].version);
   
   // Client's version doesn't match server
   if (clientVersion !== serverVersion) {
@@ -246,14 +302,19 @@ async function handleUpdateWithVersion(operation) {
   }
   
   // Update and increment version atomically
+  const { assignments, values } = buildAssignments(opData, ['content']);
   await db.query(
-    'UPDATE documents SET content = $1, version = version + 1 WHERE id = $2',
-    [opData.content, id]
+    `UPDATE documents SET ${[...assignments, 'version = version + 1'].join(', ')} WHERE id = $${values.length + 1}`,
+    [...values, id]
   );
-  
+
   return { success: true };
 }
 ```
+
+<Note>
+  If a user edits the same row more than once before the changes upload, every edit carries the same version. Your backend applies the first edit and rejects the others as conflicts.
+</Note>
 
 ---
 
@@ -508,12 +569,18 @@ streams:
 
 ### Step 3: Record Conflicts in Backend
 
+As in [Strategy 1](#strategy-1-timestamp-based-detection), the client must set `modified_at` in every update.
+
 **Write endpoint (Node.js):**
 
 ```javascript
 async function handleUpdateWithConflictRecording(db, operation, userId) {
   const { id, opData } = operation;
-  
+
+  if (!opData.modified_at) {
+    return { conflict: 'missing_timestamp' };
+  }
+
   const result = await db.query(
     'SELECT * FROM tasks WHERE id = $1',
     [id]
@@ -549,10 +616,13 @@ async function handleUpdateWithConflictRecording(db, operation, userId) {
   }
   
   // No conflict - apply update
-  await db.query(
-    'UPDATE tasks SET title = $1, status = $2 WHERE id = $3',
-    [opData.title, opData.status, id]
-  );
+  const { assignments, values } = buildAssignments(opData, ['title', 'status']);
+  if (assignments.length > 0) {
+    await db.query(
+      `UPDATE tasks SET ${assignments.join(', ')} WHERE id = $${values.length + 1}`,
+      [...values, id]
+    );
+  }
   
   return { success: true };
 }
@@ -579,14 +649,14 @@ function ConflictResolver() {
     const clientData = JSON.parse(conflict.client_data);
     
     if (useClientVersion) {
-      // Reapply client's changes
-      const fields = Object.keys(clientData).filter(k => k !== 'id');
-      const placeholders = fields.map(() => '?').join(', ');
+      // Reapply client's changes with a new timestamp, so they are not rejected again
+      const changes = { ...clientData, modified_at: new Date().toISOString() };
+      const fields = Object.keys(changes).filter(k => k !== 'id');
       const updates = fields.map(f => `${f} = ?`).join(', ');
       
       await powerSync.execute(
         `UPDATE ${conflict.table_name} SET ${updates} WHERE id = ?`,
-        [...fields.map(f => clientData[f]), conflict.row_id]
+        [...fields.map(f => changes[f]), conflict.row_id]
       );
     }
     // If using server version, it's already applied

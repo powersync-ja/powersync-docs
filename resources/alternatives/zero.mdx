@@ -1,0 +1,207 @@
+---
+title: "PowerSync vs Zero"
+description: "A side-by-side look at PowerSync and Zero: how queries, writes, and offline work, and what each supports."
+sidebarTitle: "Zero vs PowerSync"
+---
+
+{/* Sources for Zero claims, checked 2026-12-23 against Zero 1.13.0:
+  Docs: https://zero.rocicorp.dev/docs (when-to-use, queries, zql, mutators, auth, connection, deployment, zero-cache-config, connecting-to-postgres, status).
+  Source code: https://github.com/rocicorp/mono and the @rocicorp/zero 1.13.0 npm package, for query TTL limits, pipelines per client group, and the shared row cache.
+  Tested in a browser with @rocicorp/zero 1.13.0: a write made while connecting is still queued after a page reload, and a write made while disconnected is rejected.
+  Both code examples were type-checked against @rocicorp/zero 1.13.0 and @powersync/react 2.3.1. */}
+
+[Zero](https://zero.rocicorp.dev/) is a sync engine for TypeScript apps on Postgres, built by Rocicorp. Your app runs queries written in ZQL, Zero's TypeScript query builder. Each query returns matching data that is already on the client, then updates with results from the server.
+
+PowerSync syncs rows from your backend database into your app. Its client SDKs store data in SQLite, so apps can read and write offline. For apps that don't need offline persistence, the [PowerSync In-Memory Collection](/client-sdks/frameworks/tanstack#tanstack-db) syncs rows directly into TanStack DB.
+
+<Note>
+  This comparison reflects Zero 1.13 and PowerSync as of December 2026. Check the [Zero docs](https://zero.rocicorp.dev/docs/introduction) for current details. If you notice a mistake or an omission, [let us know](/resources/contact-us).
+</Note>
+
+## At a Glance
+
+|  | **PowerSync** | **Zero** |
+| --- | --- | --- |
+| Client storage | SQLite, or in-memory TanStack DB collections | IndexedDB on web, SQLite on React Native |
+| Client queries | SQL, ORMs, or TanStack DB | ZQL |
+| What syncs | Rows selected by Sync Streams, either up front or on demand | Results of the queries that your app runs or preloads |
+| Sorting, limits, and aggregates on the server | No. You use them in client-side queries. | Yes |
+| Offline reads | With SQLite: all synced rows. In-Memory Collection: loaded rows stay readable while the app is open. | Data from active and recently used queries |
+| Offline writes | With SQLite: yes, in a persistent upload queue. In-Memory Collection: no. | [No](https://zero.rocicorp.dev/docs/connection#why-zero-doesnt-support-offline-writes) |
+| Source databases | Postgres, MongoDB, MySQL, SQL Server, Azure DocumentDB, and Convex | Postgres |
+| Client SDKs | JavaScript (web, React Native, Node.js, Capacitor, Tauri), Dart/Flutter, Kotlin, Swift, .NET, and Rust | TypeScript (web and React Native) |
+| What you set up on the server | Sync Streams, and a write endpoint in your backend | A query endpoint and a mutate endpoint in your backend |
+| Self-hosting | Yes | Yes |
+| Open source | Yes (Apache 2.0) | Yes (Apache 2.0) |
+
+## When to Choose Each
+
+Both products replicate from Postgres using logical replication, sync changes to clients in real time, and show local writes in the UI immediately. In both, your backend can validate each write before it commits the write to your database.
+
+Consider Zero if:
+
+- You want to write one query and use it on both the client and the server.
+- Your screens sort, limit, or aggregate over more data than you want to sync to the client.
+- You want to share mutation code between the client and the server.
+
+Consider PowerSync if:
+
+- Your users need to make changes while they are offline.
+- You want a SQLite database on the client that you can query with SQL.
+- Your source database is not Postgres.
+- You are building native apps with Flutter, Kotlin, Swift, .NET, or Rust.
+
+Zero's docs have their own guidance on [when to use Zero](https://zero.rocicorp.dev/docs/when-to-use).
+
+## How Queries and Partial Sync Work
+
+With both products, you control which data reaches each client. They differ in where you define that data, and whether the server can apply sorting and limits.
+
+<Tabs>
+  <Tab title="PowerSync">
+    A Sync Stream selects the rows that a client can sync:
+
+    ```yaml
+    config:
+      edition: 3
+    
+    streams:
+      project_issues:
+        query: |
+          SELECT * FROM issues
+          WHERE project_id = subscription.parameter('project_id')
+            AND project_id IN (
+              SELECT project_id FROM project_members WHERE user_id = auth.user_id()
+            )
+    ```
+
+    The component subscribes to the stream and queries the local SQLite database:
+
+    ```tsx
+    import { useQuery } from '@powersync/react';
+    
+    type Issue = { id: string; title: string };
+    
+    export function ProjectIssues({ projectId }: { projectId: string }) {
+      const { data: issues } = useQuery<Issue>(
+        'SELECT id, title FROM issues WHERE project_id = ? ORDER BY created_at DESC LIMIT 50',
+        [projectId],
+        { streams: [{ name: 'project_issues', parameters: { project_id: projectId } }] }
+      );
+    
+      return <ul>{issues.map((issue) => <li key={issue.id}>{issue.title}</li>)}</ul>;
+    }
+    ```
+
+    The client-side query can apply sorting and limiting. The client can sort, filter, or search the data in SQLite without another request.
+  </Tab>
+  <Tab title="Zero">
+    A query definition is shared by the client and your backend's query endpoint. It assumes a Zero schema that relates `issue` to `project_member`:
+
+    ```ts
+    import { defineQueries, defineQuery } from '@rocicorp/zero';
+    import { z } from 'zod';
+    import { zql } from './schema';
+    
+    export const queries = defineQueries({
+      issues: {
+        byProject: defineQuery(
+          z.object({ projectId: z.string() }),
+          ({ args, ctx }) =>
+            zql.issue
+              .where('project_id', args.projectId)
+              .whereExists('project_members', (member) => member.where('user_id', ctx.userID))
+              .orderBy('created_at', 'desc')
+              .limit(50)
+        )
+      }
+    });
+    ```
+
+    The component runs the query by name:
+
+    ```tsx
+    import { useQuery } from '@rocicorp/zero/react';
+    import { queries } from './queries';
+    
+    export function ProjectIssues({ projectId }: { projectId: string }) {
+      const [issues] = useQuery(queries.issues.byProject({ projectId }));
+    
+      return <ul>{issues.map((issue) => <li key={issue.id}>{issue.title}</li>)}</ul>;
+    }
+    ```
+
+    The server applies the filters, sorting, and limit, so only the 50 newest issues sync to the client, along with the `project_member` rows that match the `whereExists` check.
+  </Tab>
+</Tabs>
+
+### Query Features
+
+- **PowerSync:** Client-side queries can use the features of SQLite, such as joins, common table expressions, window functions, and [full-text search](/client-sdks/full-text-search). You can also use an [ORM or query builder](/client-sdks/orms/overview). Sync Streams support filters, subqueries, and [some joins](/sync/streams/queries#using-joins), and can [select specific columns](/sync/streams/queries#selecting-columns). They don't support aggregation, sorting, or `LIMIT`.
+- **Zero:** [ZQL](https://zero.rocicorp.dev/docs/zql) supports filters, nested relationships, sorting, and limits, on both the client and the server. Zero computes aggregates on the server and syncs only the result. Other queries return whole rows. The ZQL docs don't describe common table expressions, window functions, or full-text search.
+
+Zero updates query results incrementally as data changes, on the server and on the client. PowerSync apps can get incremental client-side queries by using [TanStack DB](/client-sdks/frameworks/tanstack#tanstack-db).
+
+### What the Server Stores and Shares
+
+The PowerSync Service replicates the data that your Sync Streams reference and groups it into [buckets](/architecture/powersync-service#bucket-system). Users who have access to the same data sync from the same buckets.
+
+Zero's server component, `zero-cache`, keeps a SQLite replica of the tables in a Postgres publication. By default, the publication includes [every table in the `public` schema](https://zero.rocicorp.dev/docs/zero-cache-config), and you can provide a narrower one. `zero-cache` runs a separate set of query pipelines for each [client group](https://zero.rocicorp.dev/docs/deployment), which is the set of tabs that share data in one browser. If two users run the same query, each user has their own pipeline, although pipelines can share cached row reads. Zero currently [recommends](https://zero.rocicorp.dev/docs/when-to-use) a total dataset size below 100 GB.
+
+## How Data Is Stored on the Client
+
+PowerSync client SDKs store synced rows in a SQLite database, on every platform. On the web, SQLite runs as WebAssembly and [stores its data](/client-sdks/reference/javascript-web-storage) in the Origin Private File System (OPFS) or IndexedDB. If you use the PowerSync In-Memory Collection with TanStack DB instead, your app doesn't load SQLite, and rows are held in memory.
+
+Zero stores synced data in IndexedDB in the browser, and in SQLite on React Native. Your app reads this data through ZQL and doesn't access the underlying storage directly.
+
+## How Writes Work
+
+With both products, a write shows in the UI immediately, and your backend decides whether to accept it. The table compares PowerSync's SQLite SDKs with Zero:
+
+| Step | **PowerSync (SQLite SDKs)** | **Zero** |
+| --- | --- | --- |
+| 1. User makes a change | The app writes to the local SQLite database with SQL or an ORM. | The app calls a [mutator](https://zero.rocicorp.dev/docs/mutators), a function that changes the client-side data. |
+| 2. Send to the server | The client SDK adds the change to a persistent upload queue and calls your upload function, which sends it to your write endpoint. | Zero sends the mutator's name and arguments to `zero-cache`, which calls your mutate endpoint. |
+| 3. Apply on the server | Your write endpoint applies the change, using any language or framework. | Your mutate endpoint runs the server version of the mutator in a transaction. The client and server can share the mutator code. |
+| 4. Confirmation | The committed change syncs back and replaces the local version. | The committed change syncs back and replaces the optimistic version. |
+| If the backend rejects the write | Your upload function marks the write as complete so that the queue can continue. The local change is then replaced with the server's data. See [What Happens When a Write Fails](/handling-writes/write-path/concepts#what-happens-when-a-write-fails). | Zero reverts the optimistic change and returns the error to the app. |
+
+Zero provides TypeScript helpers for the query and mutate endpoints. You can write these endpoints in another language, but Zero [hasn't documented the mutate protocol yet](https://zero.rocicorp.dev/docs/mutators).
+
+With the PowerSync In-Memory Collection, TanStack DB mutation handlers send writes directly to your backend API, and there is no upload queue.
+
+## Offline Support
+
+|  | **PowerSync (SQLite SDKs)** | **Zero** |
+| --- | --- | --- |
+| Reads while offline | All synced rows, using any SQL query | Synced data that is still stored on the client. A query that wasn't synced recently can return partial results. |
+| Data after an app restart | Available offline | Available offline |
+| How long unused data is kept | Streams that subscribe automatically stay synced. On-demand streams that remain subscribed stay synced. If your app unsubscribes an on-demand stream, it keeps syncing for a [configurable time](/sync/streams/client-usage#ttl-time-to-live), 24 hours by default. | Queries keep syncing for a [configurable time](https://zero.rocicorp.dev/docs/queries) after your app stops using them: 5 minutes by default, and 10 minutes at most. This time only counts while Zero is running. |
+| Writes while offline | Saved in the upload queue until the client reconnects and uploads them | Queued for a short period while Zero tries to reconnect (1 minute by default), then [rejected](https://zero.rocicorp.dev/docs/connection) until the connection returns |
+
+Zero's queue covers short connection drops, and writes in the queue are kept if the page reloads. Zero's docs [state](https://zero.rocicorp.dev/docs/connection) that it doesn't support offline writes and isn't designed for long offline periods.
+
+PowerSync keeps writes in the upload queue until your upload function marks them as complete, however long the client is offline. If other users change the same data in that time, your backend decides [how to resolve the conflict](/handling-writes/handling-update-conflicts). Clients can stay offline for an arbitrary period of time, reconnect and resume delta syncing.
+
+## Auth and Permissions
+
+PowerSync clients connect with a JWT, either from your auth provider or issued by your backend. Sync Streams use claims from the token, such as the user ID, to decide which rows each client receives. Your write endpoint authorizes writes. See [Authentication](/configuration/auth/overview).
+
+Zero clients authenticate with [cookies or a bearer token](https://zero.rocicorp.dev/docs/auth), which Zero forwards to your endpoints. Your query endpoint controls read access by adding filters to queries. Your mutate endpoint controls write access in mutator code.
+
+## Hosting
+
+|  | **PowerSync** | **Zero** |
+| --- | --- | --- |
+| Managed cloud | PowerSync Cloud | Cloud Zero. Full public availability is [planned](https://zero.rocicorp.dev/docs/status). |
+| Server components to self-host | The PowerSync Service, which runs as API and replication containers in production, and a scheduled compact job | `zero-cache`, which runs as view-syncers and replication-managers in a [multi-node setup](https://zero.rocicorp.dev/docs/deployment) |
+| Storage to self-host | A MongoDB or Postgres database for [bucket storage](/maintenance-ops/self-hosting/deployment-architecture#storage-requirements) | Disk for the SQLite replica, a Postgres database for client state (your source database by default), and storage for replica backups in a multi-node setup |
+
+For PowerSync, see [Self-Hosting](/intro/self-hosting) and [Deployment Architecture](/maintenance-ops/self-hosting/deployment-architecture).
+
+## Learn More
+
+- [Sync Streams](/sync/streams/overview): define which data syncs to each client
+- [Client Architecture](/architecture/client-architecture): how PowerSync stores data and queues writes on the client
+- [TanStack DB](/client-sdks/frameworks/tanstack#choose-a-collection): choose between the SQLite and in-memory collections
+- [Zero documentation](https://zero.rocicorp.dev/docs/introduction)

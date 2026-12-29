@@ -1,0 +1,721 @@
+---
+title: "Migrating a MongoDB and Swift iOS Point of Sale App to Offline-First"
+description: "Make an online-only SwiftUI point-of-sale (POS) app on iPhone or iPad work offline with PowerSync, while you keep MongoDB and your existing Node.js API."
+sidebarTitle: "MongoDB and Swift (iOS)"
+keywords:
+  - "mongodb"
+  - "change streams"
+  - "swift"
+  - "swiftui"
+  - "ios"
+  - "ipad"
+  - "node.js"
+  - "express"
+  - "point of sale"
+  - "pos"
+  - "retail"
+  - "offline"
+  - "offline mode"
+  - "realm"
+  - "atlas device sync"
+---
+
+<Tip>
+  To have a coding agent migrate your app, skip to the [Prompt for Your Coding Agent](#prompt-for-your-coding-agent) section below.
+</Tip>
+
+A SwiftUI point-of-sale (POS) app on iOS with a MongoDB backend must keep ringing up sales when the store's internet connection drops.
+
+The app in this guide targets iOS 17. Its backend API is built with Node.js and Express in TypeScript, using MongoDB for persistence. The migration to PowerSync keeps the existing MongoDB documents and validators, and makes minor changes to one backend API endpoint. The app gets a local SQLite database. It reads from and writes to only that database, whether it's online or offline. PowerSync syncs the local database with MongoDB.
+
+The POS app that is shown in this article is only used as an example. The same architecture and migration steps would apply to any Swift app with a backend API on MongoDB.
+
+MongoDB discontinued Atlas Device Sync on September 30, 2025. If your app still uses it, see the [MongoDB Atlas Device Sync Migration Guide](/migration-guides/atlas-device-sync).
+
+The [companion repo](https://github.com/powersync-community/powersync-pos-mongodb-swift-demo) has both versions: the original REST app on the `main` branch, and the PowerSync version on the `powersync-swift` branch. To run the app in an iOS Simulator, see the repo's [README](https://github.com/powersync-community/powersync-pos-mongodb-swift-demo#readme).
+
+## The Starting Point: An Online-Only REST App
+
+This app is fully dependent on its backend API. The catalog, the cart, and recent sales are only stored in its `@Observable` model. When the network goes down or the backend API is unavailable, the screen is unable to display data.
+
+```mermaid
+flowchart LR
+  App["SwiftUI app<br/>(in memory)"] -->|URLSession| API["Backend API<br/>(Express, TypeScript)"]
+  API --> DB[("MongoDB")]
+  BackOffice["Back office"] --> DB
+```
+
+There are three collections. Every `_id` is a BSON `UUID`, money is `Decimal128`, and times are `Date` values in UTC:
+
+```js db/init.js
+// The app's database: collections, validators, indexes, seed data, and the API's user.
+const pos = db.getSiblingDB('pos');
+
+pos.createCollection('products', {
+  validator: {
+    $jsonSchema: {
+      required: ['_id', 'sku', 'name', 'price', 'active'],
+      properties: {
+        _id: { bsonType: 'binData' }, // UUID
+        sku: { bsonType: 'string', maxLength: 32 },
+        name: { bsonType: 'string', maxLength: 200 },
+        price: { bsonType: 'decimal' },
+        active: { bsonType: 'bool' },
+      },
+    },
+  },
+});
+pos.products.createIndex({ sku: 1 }, { unique: true });
+
+pos.createCollection('sales', {
+  validator: {
+    $jsonSchema: {
+      required: ['_id', 'store_id', 'terminal_id', 'sold_at', 'total', 'kind', 'original_sale_id'],
+      properties: {
+        _id: { bsonType: 'binData' },
+        store_id: { bsonType: 'binData' },
+        terminal_id: { bsonType: 'string', maxLength: 64 },
+        sold_at: { bsonType: 'date' }, // UTC
+        total: { bsonType: 'decimal' },
+        kind: { enum: ['sale', 'refund'] },
+        original_sale_id: { bsonType: ['binData', 'null'] }, // for a refund, the sale it refunds
+      },
+    },
+  },
+});
+pos.sales.createIndex({ store_id: 1, sold_at: -1 });
+// A sale can be refunded once: a second refund of the same sale is a duplicate key.
+pos.sales.createIndex({ original_sale_id: 1 }, { unique: true, partialFilterExpression: { kind: 'refund' } });
+
+pos.createCollection('sale_lines', {
+  validator: {
+    $jsonSchema: {
+      required: ['_id', 'sale_id', 'store_id', 'product_id', 'qty', 'unit_price'],
+      properties: {
+        _id: { bsonType: 'binData' },
+        sale_id: { bsonType: 'binData' },
+        store_id: { bsonType: 'binData' },
+        product_id: { bsonType: 'binData' },
+        qty: { bsonType: 'int' },
+        unit_price: { bsonType: 'decimal' }, // the price at sale time
+      },
+    },
+  },
+});
+pos.sale_lines.createIndex({ sale_id: 1 });
+
+// ...seed data and the API's user.
+```
+
+<Note>
+  Most MongoDB apps embed a sale's lines in the sale document. This guide keeps them in a separate `sale_lines` collection, so that the client code stays portable across backends. An embedded array syncs as a JSON text column that the app can query. See [Querying JSON Data in SQLite](/client-sdks/advanced/query-json-in-sqlite).
+
+  If your collections keep `ObjectId` values for `_id` (MongoDB's default), generate each ID in Swift instead of with SQLite's `uuid()` (Step 5), and convert it with `new ObjectId(id)` in the backend API. See [Client ID](/sync/advanced/client-id).
+</Note>
+
+For auth, the backend API issues its own RS256 tokens. Each one carries the terminal ID in `sub`, a `store_id` claim, and the audience `pos-api`, and the API publishes the public key at `/.well-known/jwks.json`. The repo's `POST /api/auth/token` endpoint stands in for your real authentication flow.
+
+Sales and refunds are both recorded using `POST /api/sales`. A sale can be refunded only once, and a unique index on `original_sale_id` enforces this rule. If a second refund is made against the same sale, the API returns an HTTP 409 and "This sale was already refunded." Ordinary sales are always accepted.
+
+### Failure Modes
+
+The online-only app is rather brittle:
+
+- It has no upload queue. A sale that errors out will wait in memory, until the cashier taps **Charge** again. If the app crashes the sale is lost forever.
+- An app that starts offline has an empty catalog, and is unusable - the cashier can't ring anything up.
+- When the back office changes a price or deactivates a product in MongoDB, the device doesn't update until the cashier taps the **Refresh** button.
+
+### Baseline Code
+
+`charge()` posts the cart to the backend API. When that call fails, an error banner appears and the cart stays as it was, ready for the cashier to try again. Nothing queues the sale or retries it:
+
+```swift RegisterModel.swift
+func charge() async {
+    banner = nil
+    let lines = grouped(cart)
+    do {
+        try await api.postSale(SaleRequest(
+            kind: "sale", total: total(cart), originalSaleId: nil,
+            lines: lines.map { LineRequest(productId: $0.product.id, qty: $0.qty, unitPrice: $0.product.price) }))
+        cart.removeAll()
+    } catch {
+        show(error)
+        guard let error = error as? ApiError, error.status < 500 else { return } // Reload after a 4xx, not after a network error or 5xx.
+    }
+    await load()
+}
+```
+
+## Migrating to Offline-First with PowerSync
+
+After the migration to PowerSync is complete, the app reads and writes only its local SQLite database. The [PowerSync Service](/architecture/powersync-service) automatically sends changes from MongoDB's change streams to the device. The [client SDK](/client-sdks/reference/swift) calls a [mutation uploader](/configuration/app-backend/client-side-integration#mutation-uploader) that you write, which posts local writes to the existing backend API.
+
+For the full diff of the migration, including the backend API change, see the [comparison between `main` and `powersync-swift`](https://github.com/powersync-community/powersync-pos-mongodb-swift-demo/compare/main...powersync-swift) in the companion repo.
+
+```mermaid
+flowchart LR
+  App["SwiftUI app<br/>(local SQLite)"] -->|"uploads writes"| API["Backend API<br/>(Express, TypeScript)"]
+  API --> DB[("MongoDB")]
+  BackOffice["Back office"] --> DB
+  DB -->|"change streams"| PS["PowerSync<br/>Service"]
+  PS -->|"streams changes"| App
+```
+
+### What Changes and What Stays
+
+|  | Before | After |
+| --- | --- | --- |
+| Reads | REST calls | Watched local SQLite queries. UI updates live to backend changes. |
+| Writes | `POST` - fails offline | Write to SQLite. The client SDK adds the write to the [upload queue](/architecture/client-architecture#writing-data-via-sqlite-database-and-upload-queue) and uploads it through your mutation uploader (Step 5). |
+| Back-office changes | Seen after a manual refresh or restart | Appear on the device without a refresh. |
+| IDs | The backend API's `new UUID()` | Generated on the device with `uuid()`, stored as the same BSON `UUID`. |
+| Backend API | REST endpoints | Read endpoints are no longer needed once every device runs the new app. `POST /api/sales` stays and accepts the sale ID that the device generated. |
+
+### Prompt for Your Coding Agent
+
+To have a coding agent do this migration, copy this prompt.
+
+```text Build with AI expandable icon=sparkles wrap
+You are migrating this project to PowerSync so that it works offline. This project is an online-only Swift app (SwiftUI on iOS) with its own backend API on MongoDB. The app will read and write a local SQLite database. PowerSync sends changes from MongoDB change streams to the device, and the app uploads local writes through the existing backend API.
+
+## Sources
+
+Read these before you explore this project:
+
+- The migration guide (follow its steps in order): https://docs.powersync.com/migration-guides/mongodb-swift.md
+- The companion repo, a worked example of the same migration: https://github.com/powersync-community/powersync-pos-mongodb-swift-demo. `main` is the online-only app, and `powersync-swift` is the migrated app, including the backend API change. The full diff is https://github.com/powersync-community/powersync-pos-mongodb-swift-demo/compare/main...powersync-swift. Map each change onto this project, then check your result against that diff.
+
+## Explore, then interview me
+
+Explore this project first. Find:
+
+1. The collections the app reads and writes, the type of each `_id`, and any embedded arrays.
+2. The HTTP client, the models, every read and write call, and where screen state lives.
+3. The backend API's write endpoints, the business rules they enforce, and the status codes they return.
+4. How the app gets its auth token, and whether the backend API publishes a JWKS.
+
+Then ask me, in one batch, everything that you can't determine and that affects correctness. Always ask:
+
+- Which data each device gets (the Sync Streams).
+- Whether I use PowerSync Cloud or self-host the PowerSync Service, and how the Service reaches MongoDB (Private Endpoints or an IP allowlist).
+- Where MongoDB runs, which version, and whether it's a replica set.
+- Whether I can create roles and run `collMod`, or whether a DBA runs that step.
+
+## Requirements
+
+These come from the guide and the pages it links. Treat them as requirements:
+
+- Use `powersync-swift` version 1.17.0 or later. Connect with `connect(endpoint:authenticator:mutationUploader:options:)`: an `Authenticator` and a mutation uploader, not `PowerSyncBackendConnector`.
+- Use MongoDB as a replica set, prepared as https://docs.powersync.com/configuration/source-db/setup.md#mongodb describes, with Post Images set to read-only.
+- Every stream query aliases `_id AS id`, with `*` first: `SELECT *, _id AS id FROM …`.
+- Collections the app writes use BSON `UUID` `_id`s. For `ObjectId`, follow https://docs.powersync.com/sync/advanced/client-id.md
+- Generate IDs with `uuid()` inside the SQLite `INSERT` (a parent's ID from `SELECT uuid()` in the same transaction). The mutation uploader forwards each entry's `id`, and the backend API stores it as `new UUID(id)`.
+- `Date` fields hold UTC. Device timestamps come from `strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`.
+- Keep `Decimal128` fields. Money syncs as text: keep it exact on the device (text or integer cents, not a `Double`), upload it as a decimal string, and parse it with `Decimal128.fromString`. Read upload values from `opDataTyped`, where a whole amount arrives as `.int`, and format money without the current locale. Don't convert money to a floating-point number on the server.
+- Put the scope key that the streams filter on (such as `store_id`) on every synced collection: https://docs.powersync.com/sync/advanced/reducing-bucket-count.md#denormalizing-the-scope-key
+- Sync each device's own writes back to it. Otherwise, uploaded documents disappear from the device at the next checkpoint.
+- Tokens meet https://docs.powersync.com/configuration/auth/custom.md#jwt-requirements and carry every claim the streams filter on. A claim compared with a BSON `UUID` holds its lowercase, dashed string form.
+- Each write endpoint accepts the device's `id`, and returns 200 for a repeat before it checks business rules. On duplicate key error 11000, look the ID up first and return 200 if it's stored. Only then map a rule's unique index to its 4xx.
+- In write endpoints, don't use `upsert: true`, `replaceOne`, or `findOneAndUpdate` with upsert. Don't catch errors inside a `withTransaction` callback without rethrowing them.
+- In your mutation uploader, handle every entry in the transaction, or fail. Never complete a transaction with an entry you didn't send.
+- Classify every response. Only a 2xx response is a success. Have the API client refresh the token on a 401 and retry once. Treat 408 and 429 as retryable. On any other 4xx, the write is rejected: remove it from the queue, and tell the user. Treat a 4xx as a rejection only if it carries the backend API's own error body; retry any other 4xx (a proxy's or load balancer's). Keep each rejected write (local table or server dead-letter) so none is lost silently. Let everything else propagate so the client SDK retries. See https://docs.powersync.com/handling-writes/write-path/existing-api.md#what-uploaddata-must-do
+- Don't add a second queue (a hand-written outbox table, `UserDefaults`, files) next to PowerSync's upload queue.
+- Keep business rules in the backend API.
+
+## Verify
+
+When you finish, help me run these checks:
+
+1. Start the app online, then again with no network. Both times, the data loads from the local database.
+2. Make a write online. It reaches MongoDB as BSON `UUID`, `Decimal128`, and `Date` values, and it syncs back as one row, not two.
+3. Change a document directly in MongoDB. The app updates without a refresh.
+4. Make a write offline, quit the app (swipe it away), open it again, then reconnect. The write uploads.
+5. Make a write that a business rule rejects (for example, from a device that was offline), then reconnect. The app shows the rejection, and the rejected write is kept.
+```
+
+## Step 1: Prepare MongoDB for Change Streams
+
+The PowerSync Service reads every change to the database from MongoDB [change streams](https://www.mongodb.com/docs/manual/changeStreams/), including any writes that bypass the backend API, such as bulk updates or migrations. It streams them to devices as [deltas](/resources/architecture-guides/offline-first-architecture#delta-sync-incremental-pull).
+
+For this step, you need someone who can create roles and change collection options. [MongoDB Setup](/configuration/source-db/setup#mongodb) covers the details: permissions, post-images, Atlas built-in roles, and Private Endpoints.
+
+PowerSync needs MongoDB 7.0 or later, as a replica set. PowerSync doesn't currently support [sharded clusters](/sync/advanced/sharded-databases). The companion repo was already a replica set: its sale-and-lines transaction needs one.
+
+### The Setup Script
+
+The companion repo does all of this in one script, [`db/powersync.js`](https://github.com/powersync-community/powersync-pos-mongodb-swift-demo/blob/powersync-swift/db/powersync.js), which runs after `db/init.js`. To use it on an existing database, replace `pos` with your database name and run it with `mongosh`. On MongoDB Atlas, run only the post-images loop, and create the role and user in Atlas instead, as [MongoDB Setup](/configuration/source-db/setup#privileges-required-self-hosted-or-custom-roles) describes.
+
+<Steps>
+  <Step title="Turn On Post-Images for Each Synced Collection">
+    ```js
+    // Run once, as an admin.
+    const pos = db.getSiblingDB('pos');
+    
+    // Post-images on every collection that the Sync Streams read.
+    for (const c of ['products', 'sales', 'sale_lines']) {
+      pos.runCommand({ collMod: c, changeStreamPreAndPostImages: { enabled: true } });
+    }
+    ```
+
+    The Service runs with `post_images: read_only`, so it never changes collection options itself. Create any synced collection that you add later with the option, before anything writes to it. To check which collections have it, see [Post Images](/configuration/source-db/setup#post-images).
+  </Step>
+  <Step title="Create a Role and User for the PowerSync Service">
+    ```js
+    // The replication role and user: read and watch `pos`, and manage `_powersync_checkpoints`.
+    pos.createRole({
+      role: 'powersync',
+      privileges: [
+        { resource: { db: 'pos', collection: '' }, actions: ['listCollections', 'find', 'changeStream'] },
+        {
+          resource: { db: 'pos', collection: '_powersync_checkpoints' },
+          actions: ['createCollection', 'dropCollection', 'find', 'changeStream', 'insert', 'update', 'remove'],
+        },
+      ],
+      roles: [],
+    });
+    pos.createUser({ user: 'powersync', pwd: 'powersync', roles: ['powersync'] }); // local development password
+    ```
+
+    The Service creates the `_powersync_checkpoints` collection itself, which is why the role can create and drop it.
+  </Step>
+  <Step title="Create the Bucket Storage User (Self-Hosting Only)">
+    A self-hosted Service (Step 2) keeps its sync data in a separate database, its [bucket storage](/configuration/powersync-service/self-hosted-instances). On PowerSync Cloud, skip this step.
+
+    ```js
+    // Bucket storage for a self-hosted Service: same replica set, its own database.
+    db.getSiblingDB('powersync_storage').createUser({
+      user: 'powersync_storage',
+      pwd: 'powersync', // local development password
+      roles: ['readWrite', 'dbAdmin'],
+    });
+    ```
+  </Step>
+</Steps>
+
+## Step 2: Run the PowerSync Service
+
+Devices get their data from the [PowerSync Service](/architecture/powersync-service), which holds each device's sync data and streams changes to it.
+
+On both self-hosted and Cloud deployments, your tokens will need the audience (`aud`) claim that the Service expects, and the `store_id` claim that Step 3 filters on. If you already sign in with a provider whose JWTs PowerSync can verify, use its JWKS and add the claim there. See [Common Authentication Providers](/configuration/auth/overview#common-authentication-providers). If your backend API doesn't issue JWTs yet, you will need to add a token endpoint and a JWKS as part of the migration. [Custom Authentication](/configuration/auth/custom) lists the required claims.
+
+In production, set up an alert for replication errors. See [Issue Alerts](/maintenance-ops/production-readiness-guide#issue-alerts).
+
+### PowerSync Cloud
+
+Create a [PowerSync Cloud instance](/configuration/powersync-service/cloud-instances) and connect it to MongoDB as the `powersync` user from Step 1. In the connection settings, set **Post Images** to **Read-only**, to match Step 1. PowerSync Cloud hosts bucket storage for you.
+
+On Team and Enterprise plans, MongoDB Atlas on AWS can use [Private Endpoints](/configuration/source-db/private-endpoints). Otherwise, MongoDB must allow [PowerSync's IP addresses](/configuration/source-db/security-and-ip-filtering). In the instance's client auth settings, set the JWKS URI to your backend API's JWKS, at a URL that PowerSync Cloud can reach from the internet.
+
+### Self-Hosted PowerSync
+
+The companion repo [self-hosts](/intro/self-hosting) the Service (`journeyapps/powersync-service:1.31.1`) with Docker Compose, in its [`docker-compose.yml`](https://github.com/powersync-community/powersync-pos-mongodb-swift-demo/blob/powersync-swift/docker-compose.yml). The Service reads its settings from `service.yaml`:
+
+```yaml service.yaml
+# PowerSync Service config (self-hosted).
+replication:
+  connections:
+    - type: mongodb
+      uri: mongodb://powersync:powersync@mongo:27017/pos # Local development credentials. authSource defaults to pos.
+      post_images: read_only
+
+storage:
+  type: mongodb
+  uri: mongodb://powersync_storage:powersync@mongo:27017/powersync_storage # Local development credentials.
+
+port: 8080
+
+sync_config:
+  path: sync-config.yaml
+
+client_auth:
+  jwks_uri: http://server:8081/.well-known/jwks.json
+  audience: ["pos-api"]
+```
+
+For production deployments, see [Deployment Architecture](/maintenance-ops/self-hosting/deployment-architecture), and set up [compacting](/maintenance-ops/compacting-buckets).
+
+## Step 3: Define the Data That Each Device Gets
+
+Each device needs the full active catalog to ring up sales, and [its own store's sales](/resources/architecture-guides/offline-first-architecture#partial-sync) to look up and refund.
+
+Use [Sync Streams](/sync/streams/overview) to define which documents go to which device:
+
+```yaml sync-config.yaml
+config:
+  edition: 3
+
+streams:
+  # Every device gets the active catalog.
+  catalog:
+    auto_subscribe: true
+    query: SELECT *, _id AS id FROM products WHERE active = true
+
+  # Production: this syncs every sale the store has made. Archive old sales on the server, or filter on a flag field.
+  store_sales:
+    auto_subscribe: true
+    queries:
+      - SELECT *, _id AS id FROM sales WHERE store_id = auth.parameter('store_id')
+      - SELECT *, _id AS id FROM sale_lines WHERE store_id = auth.parameter('store_id')
+```
+
+Notes:
+
+- `_id AS id`: each synced row needs an `id`. Put `*` first, so the alias wins. See [Client ID](/sync/advanced/client-id).
+- `auth.parameter('store_id')` reads the `store_id` claim from the Step 2 token. Filtering happens in the Service, and other stores' sales never reach the device. The claim has to be the synced form of a BSON `UUID`: lowercase, with dashes (what the Node.js driver's `toHexString()` returns). See [MongoDB Type Mapping](/sync/types#mongodb-type-mapping).
+- Setting `active: false` takes a product out of the stream's scope, and the Service removes it from devices. Deleting a document has the same effect.
+- `sale_lines` carries `store_id`, so the stream filters it directly. Put the scope key (here, `store_id`) on every synced collection, and backfill it where it's missing. See [Denormalizing the Scope Key](/sync/advanced/reducing-bucket-count#denormalizing-the-scope-key).
+
+After you change this file, restart the self-hosted PowerSync Service, or [deploy the Sync Config](/configuration/powersync-service/cloud-instances#configure-your-instance) on PowerSync Cloud. For a large database, see [Update Sync Streams](/maintenance-ops/self-hosting/update-sync-streams).
+
+## Step 4: Swap the App's Reads to Local SQLite
+
+From this step on, the screen reads the [local database](/resources/architecture-guides/offline-first-architecture#local-database) instead of calling the backend API.
+
+Add the `powersync-swift` package (`https://github.com/powersync-ja/powersync-swift`), version 1.17.0 or later, with its `PowerSync` product. See the [Swift SDK](/client-sdks/reference/swift) reference.
+
+### Define the Schema
+
+MongoDB documents land in SQLite tables, and each BSON type maps to a SQLite type. See [MongoDB Type Mapping](/sync/types#mongodb-type-mapping).
+
+The [client-side schema](/architecture/client-architecture#client-side-schema-and-sqlite-database-structure) declares the local tables. PowerSync adds the `id` column automatically, so you should not include it in the schema definition.
+
+```swift Schema.swift
+import PowerSync
+
+// Production: keep money as text (or integer cents) and do the arithmetic in a decimal type.
+let schema = Schema(
+    Table(name: "products", columns: [.text("sku"), .text("name"), .real("price")]),
+    Table(name: "sales", columns: [
+        .text("terminal_id"), .text("sold_at"), .real("total"), .text("kind"), .text("original_sale_id"),
+    ]),
+    Table(name: "sale_lines", columns: [
+        .text("sale_id"), .text("product_id"), .integer("qty"), .real("unit_price"),
+    ])
+)
+```
+
+- **Money**: `Decimal128` syncs as text, such as `"4.50"`. A `.real` column makes the app read it as a `Double`.
+- **Declare only what the app reads**: The schema leaves out `active`, `store_id`, and `_id`. The Service filters on `active` and `store_id`.
+
+<Tip>
+  To generate this schema from your Sync Streams, use the **Connect** button in the [PowerSync Dashboard](https://dashboard.powersync.com/), or the **Client SDK Setup** page of the [Self-Hosted Dashboard](/maintenance-ops/self-hosting/dashboard).
+</Tip>
+
+### On Startup: Open the Database and Connect
+
+On app init, open the database and call `connect()`. This returns immediately. On first launch, there might be a slight delay as the local DB is populated, but once the local DB has been populated, the screen will immediately display data on launch.
+
+```swift RegisterModel.swift
+init() {
+    // ...the terminal ID and the Api actor (api).
+    db = PowerSyncDatabase(schema: schema, dbFilename: "pos.db", initialStatements: ["PRAGMA fullfsync = ON"])
+}
+
+func connect() async {
+    let uploader = SaleUploader(api: api) { [weak self] message in self?.banner = message } // Step 5
+    // Production: on a fresh install with no network, the catalog is empty until the first sync.
+    // Call try await db.waitForFirstSync(), or show a syncing state until db.currentStatus.hasSynced is true.
+    do {
+        // powerSyncUrl is your PowerSync Cloud instance URL, or your self-hosted Service's URL.
+        try await db.connect(
+            endpoint: powerSyncUrl, authenticator: api, mutationUploader: uploader.upload, options: ConnectOptions())
+    } catch {
+        banner = error.localizedDescription
+    }
+}
+```
+
+The `Api` actor is the authenticator. `resolveCredentials()` returns the backend API's own token. See [When `resolveCredentials()` is Called](/configuration/app-backend/client-side-integration#when-resolvecredentials-is-called).
+
+```swift Api.swift
+/// Also the PowerSync authenticator: the PowerSync Service checks the API's own token against the API's JWKS.
+actor Api: Authenticator {
+    // ...the cached token, token(), postSale(_:), and the 401 retry.
+
+    func resolveCredentials() async throws -> String {
+        try await token()
+    }
+
+    /// The client SDK calls this when the token is about to expire, or when the PowerSync Service rejects it.
+    func invalidateCredentials() async {
+        token = nil
+    }
+}
+```
+
+### Replace the REST-Based Loads with Watch Queries
+
+The catalog now comes from a [watched](/client-sdks/watch-queries) local query. This query reads from the local DB so it works even when the app is offline. Because it is watched, it will update immediately when the underlying data changes.
+
+```swift RegisterModel.swift
+func watchProducts() async {
+    do {
+        for try await rows in try db.watch(
+            sql: "SELECT id, sku, name, price FROM products ORDER BY name", parameters: [],
+            mapper: { row in
+                Product(id: try row.getString(name: "id"), sku: try row.getString(name: "sku"),
+                        name: try row.getString(name: "name"), price: try row.getDouble(name: "price"))
+            }
+        ) {
+            products = rows
+        }
+    } catch {
+        banner = error.localizedDescription
+    }
+}
+
+// ...watchSales() and watchPending() have the same shape.
+```
+
+The view calls `connect()` and starts each watch in its own `.task`.
+
+### Code You Remove and Add
+
+Remove:
+
+- The `products()` and `sales()` `GET` calls, and their `Decodable` read models.
+- `load()` and `show(_:)`, with the "Couldn't reach the server" error path.
+- The **Refresh** button.
+
+Add:
+
+- The schema, `Api`'s `Authenticator` conformance, the mutation uploader (Step 5), and the watched queries.
+- A [sync status line](#step-7-test-offline-behavior).
+- In production, a diagnostics view and log forwarding for release builds. See [SDK Diagnostics](/maintenance-ops/production-readiness-guide#sdk-diagnostics) and [Client Logging](/maintenance-ops/production-readiness-guide#client-logging).
+
+If your app signs a device out or re-enrolls it, ensure that you call `disconnectAndClear()` only once the upload queue is empty, because it deletes any unsent writes. The queue is empty once `SELECT EXISTS(SELECT 1 FROM ps_crud)` is false (the companion repo watches it in `watchPending()`).
+
+## Step 5: Move Writes to the Upload Queue
+
+A sale must be saved even with no network, and it must reach MongoDB [exactly once](/resources/architecture-guides/offline-first-architecture#exactly-once-delivery). PowerSync records every local write in its upload queue, in the same transaction as the write. The upload queue works as an [outbox](/resources/architecture-guides/offline-first-architecture#outbox-pattern).
+
+### Record a Sale Locally
+
+Ringing up a sale becomes one local transaction: insert the sale and its lines. `charge()` makes no network call, so it has no network error path to handle. The screen updates through its watched queries ([read-your-writes](/resources/architecture-guides/offline-first-architecture#optimistic-ui-read-your-writes)):
+
+```swift RegisterModel.swift
+func charge() async {
+    banner = nil
+    let lines = grouped(cart)
+    let amount = NSDecimalNumber(decimal: total(cart)).doubleValue // a REAL column; money() formats it back to a two-decimal string
+    let terminalId = self.terminalId
+    do {
+        try await db.writeTransaction { tx in
+            let saleId = try tx.get(sql: "SELECT uuid()", parameters: []) { try $0.getString(index: 0) }
+            try tx.execute(
+                sql: """
+                    INSERT INTO sales (id, terminal_id, sold_at, total, kind)
+                    VALUES (?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), ?, 'sale')
+                    """,
+                parameters: [saleId, terminalId, amount])
+            for line in lines {
+                try tx.execute(
+                    sql: "INSERT INTO sale_lines (id, sale_id, product_id, qty, unit_price) VALUES (uuid(), ?, ?, ?, ?)",
+                    parameters: [saleId, line.product.id, line.qty, line.product.price])
+            }
+        }
+        cart.removeAll() // Only after the commit.
+    } catch {
+        banner = error.localizedDescription
+    }
+}
+```
+
+The sale's ID is set first using PowerSync's `uuid()` function, because the records for the sale lines depend on it. Each sale line calls `uuid()` in its own `INSERT`. The IDs are created before anything is uploaded to ensure idempotency. See [Client ID](/sync/advanced/client-id) and [Idempotency Key](/resources/architecture-guides/offline-first-architecture#idempotency-key).
+
+The `strftime()` format matches the way that the Service sends a BSON `Date`. This ensures that local and synced rows are in the same sort order. There's no `store_id` in the insert because the backend must populate the `store_id` from the auth token.
+
+In this app, a refund is one `INSERT` into `sales`, with `uuid()` for its ID, `kind = 'refund'`, the original sale's `total`, and `original_sale_id` set. A device can refund a sale it hasn't uploaded yet, because it created the sale's ID. See [Make Sales Append-Only](/resources/architecture-guides/offline-first-pos#4-make-sales-append-only).
+
+### Upload Through the Existing API
+
+Whenever the client SDK calls the mutation uploader, it picks up the next transaction from the upload queue with `getNextCrudTransaction()`. That's either a sale with its lines or a single refund. The uploader posts it to the existing endpoint and calls `complete()`, which removes it from the queue:
+
+```swift SaleUploader.swift
+actor SaleUploader {
+    let api: Api
+    let onRejected: @MainActor @Sendable (String) -> Void // The screen shows it as a banner.
+    // ...init(api:onRejected:)
+
+    func upload(_ db: any PowerSyncDatabaseProtocol) async throws {
+        guard let tx = try await db.getNextCrudTransaction() else { return }
+        guard let saleEntry = tx.crud.first(where: { $0.table == "sales" }), let sale = saleEntry.opDataTyped else {
+            throw UploadError.unexpectedTransaction // The app only inserts sales. Without one, the transaction isn't completed and stays queued.
+        }
+        let kind = text(sale["kind"])
+        let body = SaleRequest(
+            id: saleEntry.id, kind: kind, soldAt: text(sale["sold_at"]),
+            total: money(sale["total"]), originalSaleId: text(sale["original_sale_id"]),
+            lines: tx.crud.filter { $0.table == "sale_lines" }.map { line in
+                let l = line.opDataTyped ?? [:]
+                return LineRequest(id: line.id, productId: text(l["product_id"]), qty: int(l["qty"]),
+                                   unitPrice: money(l["unit_price"]))
+            })
+        // 401 (Api already retried with a new token), 5xx and URLError propagate, so the transaction stays queued.
+        // Production: treat 408 and 429 like 5xx, and rethrow so the client SDK retries.
+        do {
+            try await api.postSale(body)
+        } catch let error as ApiError where error.status != 401 && (400..<500).contains(error.status) {
+            // Rejected and removed from the queue. Show it, then complete.
+            // Production: only a 2xx is a success. Reject a 4xx only if it has the API's own error body (retry a proxy's),
+            // and complete only when the response is the API's own (it echoes the sale's ID).
+            // Production: keep rejected writes (a local-only table, or a dead-letter collection on the server) so none is lost silently.
+            await onRejected("\(kind == "refund" ? "Refund" : "Sale") not saved. \(error.message)")
+        }
+        // Production: complete() also removes any entry in the transaction that wasn't sent. Send or reject each one.
+        try await tx.complete()
+    }
+}
+
+// ...text() and int() read the other values.
+
+/// Money as a two-decimal string, for Decimal128.
+nonisolated func money(_ value: JsonValue?) -> String? {
+    switch value {
+    case .double(let d): String(format: "%.2f", d) // No locale, so the separator is always ".".
+    case .int(let i): String(format: "%.2f", Double(i))
+    case .string(let s): s
+    default: nil
+    }
+}
+```
+
+`opDataTyped` gives JSON values. A whole amount arrives as `.int`, not `.double`, so `money()` handles both. The backend API parses the string with `Decimal128.fromString`, so no `Double` reaches MongoDB.
+
+The mutation uploader handles each response as [Use Your Existing API](/handling-writes/write-path/existing-api) describes. The companion repo has one write endpoint. If your app has several, you route each table or operation to its own endpoint in the mutation uploader. Or send each transaction to one endpoint that routes its operations in the backend API, as the [Reference Write Implementation](/handling-writes/write-path/reference-write-implementation) does.
+
+There's no background job to write. The client SDK runs the upload loop from `connect()` and retries any upload that throws. See [When `uploadData()` is Called](/configuration/app-backend/client-side-integration#when-uploaddata-is-called). For uploads while the app is in the background, see [Background Syncing](/client-sdks/advanced/background-syncing).
+
+### Change One Endpoint in the Backend API
+
+`POST /api/sales` now takes the sale's `id` and `sold_at` from the device. Because uploads are retried, the same sale or refund can arrive twice, and the order of the checks matters. The endpoint returns 200 for a repeat first, and only then applies the business rule. The other way round, a retried refund would get a 409, refused because its own earlier upload already refunded the sale:
+
+```ts index.ts
+app.post('/api/sales', requireAuth, async (req, res) => {
+  const { id, sold_at, kind, total, original_sale_id, lines = [] } = req.body;
+  const { terminalId, storeId } = res.locals.auth as Auth;
+  const store = new UUID(storeId);
+  const saleId = id ? new UUID(id) : new UUID(); // Older app versions send no ID.
+  // Production: validate the request (kind, lines, quantities, and a refund's total against the sale).
+  // Production: if the existing sale belongs to another store or terminal, return 400 instead.
+  if (id && (await sales.findOne({ _id: saleId }, { projection: { _id: 1 } }))) {
+    res.json({ id: saleId.toHexString() });
+    return;
+  }
+  // ...a refund of a sale that isn't in this store gets 404.
+  try {
+    // The sale and its lines in one transaction.
+    await client.withSession((session) => session.withTransaction(async () => {
+      // ...insertOne() the sale and insertMany() its lines, with the device's IDs, Decimal128.fromString() for money, and new Date(sold_at).
+    }));
+  } catch (e) {
+    if (!(e instanceof MongoServerError) || e.code !== 11000) throw e;
+    // A concurrent copy of this request committed first.
+    if (await sales.findOne({ _id: saleId }, { projection: { _id: 1 } })) {
+      res.json({ id: saleId.toHexString() });
+      return;
+    }
+    // The unique index on refunds: this sale already has one.
+    if (e.keyPattern?.original_sale_id) {
+      res.status(409).json({ error: 'This sale was already refunded.' });
+      return;
+    }
+    throw e;
+  }
+  res.status(201).json({ id: saleId.toHexString() });
+});
+```
+
+- **Why `insertOne()`**: An upsert or `replaceOne` with the device's `_id` would overwrite the stored sale. A plain `insertOne()` fails on a duplicate `_id` instead.
+- **Concurrent retries**: If two copies both miss the check, `withTransaction()` retries on a write conflict, and the second copy then fails with error 11000. The `catch` block looks the ID up before it reads the refund index, so a retried refund gets 200.
+
+Deploy this endpoint change before any device runs the new app. The old endpoint ignores the device's ID, so each retry would store a duplicate sale.
+
+### Business Rules Stay in the Backend API
+
+The double-refund rule is one example. Handle any other rule your backend API enforces the same way: return 200 for a repeat before you check the rule, and a 4xx that the device shows if the rule fails.
+
+Many POS apps block refunds while offline, so allowing them is a design choice with tradeoffs. If your app allows them, the backend API must reject a second refund of the same sale, including one recorded offline: that device's upload gets the 409, and a banner tells the cashier. In production, record the rejected refund for a supervisor to review. See [Write Down Your Conflict Rules](/resources/architecture-guides/offline-first-pos#9-write-down-your-conflict-rules).
+
+<Columns cols={2}>
+  <Frame caption="Before: the second refund rejected while online.">
+    ![Baseline register screen with the error banner This sale was already refunded](/images/migration-guides/mongodb-swift/before-refund-409.png)
+  </Frame>
+
+  <Frame caption="After: refunded offline, then rejected on upload.">
+    ![Register screen with the banner Refund not saved. This sale was already refunded](/images/migration-guides/mongodb-swift/after-rejected-banner.png)
+  </Frame>
+</Columns>
+
+<Warning>
+  **Before you ship**: The companion repo marks production hardening with `// Production:` comments. These are the most important:
+
+  - **An ID reused by another device or store**: The repeat check matches the other document, so the endpoint returns 200 and the new write is lost. Check who owns the existing document, and return 400, so the device gets a rejection instead of a false success.
+  - **The device clock**: `sold_at` comes from the device. Check it against the backend API's clock.
+  - **Rejected writes**: A rejected sale or refund leaves the upload queue. The next sync removes it from the device. You should keep rejected writes in a local-only table or have the backend API record them in a dead-letter collection with a [Sync Stream](/sync/streams/overview) to send them back to the device.
+</Warning>
+
+## Step 6: See Back-Office Price Changes Without a Refresh
+
+With the companion repo running locally in the iOS Simulator, a price change written directly to MongoDB reached the screen within seconds of the update.
+
+You don't write merge code for this. While a device still has sales in its upload queue, the client SDK holds back downloaded changes until those sales are uploaded, and the device shows the old price until then. See [Snapshot the Price at the Moment of Sale](/resources/architecture-guides/offline-first-pos#10-snapshot-the-price-at-the-moment-of-sale).
+
+## Step 7: Test Offline Behavior
+
+The iOS Simulator has no airplane mode. To test offline behavior, stop the backend API and PowerSync Service containers: `docker compose stop server powersync`. On a real device, use airplane mode.
+
+The companion repo's [status line](/resources/architecture-guides/offline-first-pos#11-make-sync-status-visible-per-pos-device-and-per-store) reads `db.currentStatus.observable.connected` (the view needs `import PowerSync`). See [Accessing PowerSync Connection Status Information](/client-sdks/usage-examples#accessing-powersync-connection-status-information). For pending changes, it also watches the upload queue's table, `ps_crud`, with `SELECT EXISTS(SELECT 1 FROM ps_crud)`. "Changes pending." on its own, without "Offline.", means uploads are failing, which is what you see when the backend API is down.
+
+<Columns cols={2}>
+  <Frame caption="Before: ringing up a sale with no network shows an error.">
+    ![Baseline register screen with the error banner Couldn't reach the server. Check your connection and try again.](/images/migration-guides/mongodb-swift/before-offline-charge.png)
+  </Frame>
+
+  <Frame caption="After: the sale is saved and queued for upload.">
+    ![Register screen with the new sale at the top and the line Offline. Changes pending.](/images/migration-guides/mongodb-swift/after-offline-sale.png)
+  </Frame>
+</Columns>
+
+Unsent sales are stored in the local SQLite database, so they survive an app crash or a killed process. To verify, quit the app while offline (`xcrun simctl terminate booted com.powersync.demo.posregister`, or swipe it away) and open it again. When the app restarts the queued sales are still visible and will upload as soon as the device reconnects.
+
+To keep the last sales through a power cut, turn on `fullfsync`, as the companion repo does. The Swift SDK opens SQLite in WAL mode with SQLite's default `synchronous = FULL`, and `fullfsync` ensures that each commit reaches permanent storage, not the drive's cache:
+
+```swift RegisterModel.swift
+db = PowerSyncDatabase(schema: schema, dbFilename: "pos.db", initialStatements: ["PRAGMA fullfsync = ON"])
+```
+
+<Warning>
+  At app start, `resolveCredentials()` asks the backend API's token endpoint for a token. With the backend API down, the app can't connect to the Service unless it is able to obtain a token. To address this, you can store a valid token in the [Keychain](https://developer.apple.com/documentation/security/keychain-services). Return this token from `resolveCredentials()` while it's valid and delete it in `invalidateCredentials()`.
+</Warning>
+
+## Schema Changes
+
+In MongoDB, you add a field by writing it to a record. For example, to add an optional `note` (a string) to `sale_lines`:
+
+1. If a `$jsonSchema` validator forbids extra fields or requires the new one, update it with `collMod` first. The companion repo's validators allow it. Then start writing the field from your backend API. Because the streams select `*`, the Service picks it up without any change.
+2. On existing documents, devices read the field as `NULL`. If you backfill it with `updateMany()`, that write replicates like any other.
+3. On the client, add `.text("note")` to the `sale_lines` table. The client-side schema does not need migrations.
+4. If the app writes the field, add it to the mutation uploader's payload, and accept it in the backend endpoint.
+
+For details on how to add, drop, and rename collections, see [MongoDB Specifics](/maintenance-ops/implementing-schema-changes#mongodb-specifics). For details on how devices handle the new column, see [Client-Side Impact of Schema and Sync Config Changes](/maintenance-ops/implementing-schema-changes#client-side-impact-of-schema-and-sync-config-changes).
+
+## Next Steps
+
+<CardGroup cols={2}>
+  <Card title="MongoDB Setup" icon="database" href="/configuration/source-db/setup#mongodb">
+    Full MongoDB source database setup.
+  </Card>
+
+  <Card title="Swift SDK" icon="code" href="/client-sdks/reference/swift">
+    Reference for the Swift SDK.
+  </Card>
+
+  <Card title="Offline-First Fundamentals" icon="book" href="/resources/architecture-guides/offline-first-architecture">
+    The terms and patterns behind this guide.
+  </Card>
+
+  <Card title="POS Architecture" icon="store" href="/resources/architecture-guides/offline-first-pos">
+    Conflict rules, price snapshots, and sync status for each POS device.
+  </Card>
+</CardGroup>

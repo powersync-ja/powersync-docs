@@ -518,7 +518,7 @@ export const uploadSale: MutationUploader = async ({ database }) => {
 }
 ```
 
-We want to avoid a floating-point value reaching SQL Server, since this may lead to loss of precision. The `opData` holds a JavaScript number to represent a column with type `real`. The mutation uploader converts this using `toFixed(2)`, so that it can upload a string value that the backend API reads into a `decimal`. An invalid value (such as one that doesn't parse) gets a 400, ensuring that it will not be retried.
+We want to avoid a floating-point value reaching SQL Server, since this may lead to loss of precision. The `opData` holds a JavaScript number to represent a column with type `real`. The mutation uploader converts this using `toFixed(2)`, so that it can upload a string value that the backend API reads into a `decimal`. An invalid value (such as one that doesn't parse) gets a 400: the sale is rejected, and the app must keep it to be manually handled.
 
 The mutation uploader handles each response as we describe in [Use Your Existing API](/handling-writes/write-path/existing-api). The companion repo has one write endpoint. If your app has several endpoints, you need to route each table or operation to the appropriate endpoint in your mutation uploader. As an alternative, you can send all transactions to a single endpoint in the backend API and route the writes in the backend, as the [Reference Write Implementation](/handling-writes/write-path/reference-write-implementation) does.
 
@@ -604,7 +604,7 @@ Many POS apps block refunds while offline. Allowing them is a design choice you 
   The most important ones are:
 
   - If an ID is reused by another device or store, the endpoint returns 200, since this looks like a repeated API request. Since the request isn't retried, the new write is lost. The backend should check who owns the existing row, and return 400.
-  - The device clock is used to determine `sold_at`. The backend API should check it against its own clock and reject too much drift.
+  - The device clock is used to determine `sold_at`, and it can be wrong. The backend API should accept the sale, also store the time it received it, and flag a `sold_at` that looks wrong. Don't reject the sale: an offline sale can arrive days later.
   - Rejected writes are lost: the mutation uploader removes a rejected operation from the queue, and the client SDK removes it from the device. Keep rejected writes in a local-only table, or have the backend API record them in a dead-letter queue that syncs back to the device.
 </Warning>
 
@@ -653,8 +653,8 @@ For example, when adding a discount with `ALTER TABLE sale_lines ADD discount DE
 1. Run the `ALTER TABLE`. At this point, replication continues without the new column.
 2. [Create a second capture instance](/maintenance-ops/implementing-schema-changes#creating-a-new-capture-instance) for the table (a table can have at most two). Use a new name for this capture instance.
 3. Redeploy the Sync Config. A self-hosted Service redeploys when the file has changed, so you need to change the file (adding a comment is sufficient) and restart the Service.
-4. Devices switch once the new deployment is active. Update the app to add the new field to the schema with `discount: column.real`.
-5. If the app also writes to the field, make provision for it in the mutation uploader and the API endpoint.
+4. If the app also writes to the field, add it to the API endpoint and deploy the API change before you update the app. The old endpoint ignores an unknown field, so the value would be lost with no error.
+5. Devices switch once the new deployment is active. Update the app to add the new field to the schema with `discount: column.real`. If the app also writes to the field, send it in the mutation uploader.
 6. Disable the old capture instance once the redeployed Sync Config (step 3 above) is active.
 
 For other changes (such as dropping or renaming columns), see [SQL Server Specifics](/maintenance-ops/implementing-schema-changes#sql-server-specifics).

@@ -166,9 +166,28 @@ The `db.watch()` method executes a read query whenever a change to a dependent t
   </Tab>
 </Tabs>
 
-For advanced watch query features such as incremental updates and differential results, see [Live Queries / Watch Queries](/client-sdks/watch-queries).
+For new code, we recommend `db.query().watch()`. The `db.watch()` methods above are maintained only for backwards compatibility. See [Incremental Watch Queries](/client-sdks/watch-queries#incremental-watch-queries) and [Differential Watch Queries](/client-sdks/watch-queries#differential-watch-queries).
 
 PowerSync runs queries asynchronously on a background pool of workers. It configures SQLite write-ahead logging (WAL) so that one writer and multiple readers can operate in parallel.
+
+By default, `better-sqlite3` uses `synchronous = normal` in WAL mode. A committed write survives an app crash, but a power loss or operating system crash can roll back the most recent writes, including writes in the upload queue. If your app must keep those writes, set `synchronous = full` on the write connection:
+
+```js
+export const db = new PowerSyncDatabase({
+  schema: AppSchema,
+  database: {
+    dbFilename: 'powersync.db',
+    initializeConnection: async (connection, isWriter) => {
+      if (!isWriter) return;
+      await connection.execute('PRAGMA synchronous = FULL');
+      // macOS only: also flush the drive's own cache
+      await connection.execute('PRAGMA fullfsync = ON');
+    }
+  }
+});
+```
+
+Each commit then waits until SQLite has flushed the write to disk, which makes writes slower. See [SQLite Performance Optimizations](/client-sdks/advanced/performance-optimization).
 
 ## Upload Local Mutations
 
@@ -248,6 +267,18 @@ Run the following command in your project folder:
     ```
   </Tab>
 </Tabs>
+
+## Electron
+
+You can use this SDK in the main process of an Electron app. Run a single instance of the app, because it isn't safe to call `connect()` from more than one process. See [Multi-Process Access](/client-sdks/advanced/multi-process).
+
+If your packager puts the app in an [ASAR archive](https://www.electronjs.org/docs/latest/tutorial/asar-archives), the SDK's default database worker fails in the packaged app, because SQLite can't load the PowerSync extension from inside the archive. To fix this:
+
+1. Configure your packager to unpack the PowerSync extension from the archive.
+2. Create a custom worker that calls `startPowerSyncWorker()` with an `extensionPath` function that returns the unpacked path.
+3. Open the database with that worker through the `openWorker` option.
+
+For an example, see the [worker in the Electron main process demo](https://github.com/powersync-ja/powersync-js/blob/main/demos/example-electron-node/src/main/worker.ts). The demo uses the `node:sqlite` driver, which is for testing only. Use `better-sqlite3` in your app.
 
 ## Encryption and Custom SQLite Drivers
 

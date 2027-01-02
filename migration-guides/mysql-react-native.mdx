@@ -1,0 +1,663 @@
+---
+title: "Migrating a MySQL and React Native (Expo) Point of Sale App to Offline-First"
+description: "Make an online-only React Native (Expo) point-of-sale (POS) app work offline with PowerSync, while you keep your data in MySQL and reuse your existing Node.js API."
+sidebarTitle: "MySQL and React Native (Expo)"
+keywords:
+  - "mysql"
+  - "binlog"
+  - "gtid"
+  - "react native"
+  - "expo"
+  - "typescript"
+  - "android"
+  - "node.js"
+  - "express"
+  - "point of sale"
+  - "pos"
+  - "retail"
+  - "offline"
+  - "offline mode"
+  - "outbox"
+---
+
+<Tip>
+  To have a coding agent migrate your app, skip to the [Prompt for Your Coding Agent](#prompt-for-your-coding-agent) section below.
+</Tip>
+
+A React Native (Expo) point-of-sale (POS) app with a MySQL backend must keep ringing up sales when the store's internet connection drops.
+
+The example app is written in TypeScript and runs on Android. Its backend is a Node.js and [Express](https://expressjs.com/) API on MySQL, also in TypeScript. The migration to PowerSync keeps the MySQL tables and changes one backend API endpoint. The app gets a local SQLite database, and it reads from and writes to only that database, whether it's online or offline. PowerSync syncs the local database with MySQL.
+
+The POS app is only an example. The same architecture and migration steps apply to any React Native app with a backend API on MySQL.
+
+The [companion repo](https://github.com/powersync-community/powersync-pos-mysql-react-native-demo) has both versions: the original REST app on the `main` branch, and the PowerSync version on the `powersync-expo` branch. To run the app on an emulator, see the repo's [README](https://github.com/powersync-community/powersync-pos-mysql-react-native-demo#readme).
+
+## The Starting Point: An Online-Only REST App
+
+The initial version of the app calls the backend API for every read and write, and waits for the response.
+
+```mermaid
+flowchart LR
+  App["React Native app<br/>(Expo, TypeScript)"] -->|fetch| API["Backend API<br/>(Express, TypeScript)"]
+  API --> DB[("MySQL")]
+  BackOffice["Back office"] --> DB
+```
+
+The app has three tables, all keyed by `CHAR(36)` UUIDs with a server default of `(UUID())`:
+
+```sql db/init.sql
+CREATE TABLE products (
+  id     CHAR(36)      NOT NULL PRIMARY KEY DEFAULT (UUID()),
+  sku    VARCHAR(32)   NOT NULL UNIQUE,
+  name   VARCHAR(200)  NOT NULL,
+  price  DECIMAL(10,2) NOT NULL,
+  active BOOLEAN       NOT NULL DEFAULT TRUE
+);
+
+-- A sale or a refund. A refund points at the sale it refunds and has no lines.
+CREATE TABLE sales (
+  id               CHAR(36)      NOT NULL PRIMARY KEY DEFAULT (UUID()),
+  store_id         CHAR(36)      NOT NULL,
+  terminal_id      VARCHAR(64)   NOT NULL,
+  sold_at          DATETIME(3)   NOT NULL,
+  total            DECIMAL(10,2) NOT NULL,
+  kind             ENUM('sale', 'refund') NOT NULL DEFAULT 'sale',
+  original_sale_id CHAR(36)      NULL,
+  INDEX ix_sales_store_sold (store_id, sold_at),
+  INDEX ix_sales_original (original_sale_id)
+);
+
+-- store_id is repeated here so reports by store don't need a join.
+CREATE TABLE sale_lines (
+  id         CHAR(36)      NOT NULL PRIMARY KEY DEFAULT (UUID()),
+  sale_id    CHAR(36)      NOT NULL,
+  store_id   CHAR(36)      NOT NULL,
+  product_id CHAR(36)      NOT NULL,
+  qty        INT           NOT NULL,
+  unit_price DECIMAL(10,2) NOT NULL, -- the price at the time of the sale
+  INDEX ix_sale_lines_sale (sale_id)
+);
+```
+
+If your tables use `AUTO_INCREMENT` keys, the device writes a UUID column and the backend maps it to the integer key: see [Sequential ID Mapping](/client-sdks/advanced/sequential-id-mapping).
+
+The backend API signs RS256 tokens with `sub` set to the terminal ID and a `store_id` claim, and publishes its public key at `/.well-known/jwks.json`. The app's `api` client caches the token, and on a 401 it fetches a new one and retries once. The repo's `POST /api/auth/token` endpoint stands in for your real authentication flow.
+
+`POST /api/sales` records a sale or a refund. It enforces this app's one business rule: a second refund of the same sale gets a 409, "This sale was already refunded." Ordinary sales are always accepted.
+
+### Failure Modes
+
+The REST-based app fails in four ways:
+
+- The app has no queue. If a sale fails to send, it stays in the cart, only in the app's memory. A crash, power loss, or the OS closing the app in the background before the cashier taps **Charge** again loses it.
+- If the cashier rings up a sale while the store is offline, the app shows an error and the sale isn't recorded.
+- If the app starts while offline, the catalog is empty, so the cashier can't ring anything up.
+- If the back office changes a price or deactivates a product in MySQL, the device keeps the old catalog until the cashier taps **Refresh**, so sales ring up at the old price.
+
+### Baseline Code
+
+`charge()` calls the backend API. On any failure, the cart stays, so the cashier can tap **Charge** again. On a 4xx, the app shows the backend API's message and reloads the screen. Nothing is queued or retried:
+
+```tsx src/app/index.tsx
+/** A 4xx shows the API's error text. Anything else shows the "couldn't reach the server" message. */
+function showError(e: unknown) {
+  setBanner(e instanceof ApiError && e.status < 500 ? e.message : couldNotReach);
+}
+
+async function charge() {
+  setBanner(null);
+  const items = [...cart];
+  try {
+    await api.postSale({
+      // ...the sale and its lines, built from the cart.
+    });
+    setCart([]);
+  } catch (e) {
+    showError(e);
+    if (!(e instanceof ApiError && e.status < 500)) return;
+  }
+  await load();
+}
+```
+
+## Migrating to Offline-First with PowerSync
+
+After the migration is complete, the app reads and writes only its local SQLite database. The [PowerSync Service](/architecture/powersync-service) streams changes from MySQL's binlog to the device. The [client SDK](/client-sdks/reference/react-native-and-expo) calls your [mutation uploader](/configuration/app-backend/client-side-integration#mutation-uploader), which posts local writes to the existing backend API.
+
+For a full diff of the migration, including the backend API change, look at the [comparison between `main` and `powersync-expo`](https://github.com/powersync-community/powersync-pos-mysql-react-native-demo/compare/main...powersync-expo) in the companion repo.
+
+```mermaid
+flowchart LR
+  App["React Native app<br/>(local SQLite)"] -->|"uploads writes"| API["Backend API<br/>(Express, TypeScript)"]
+  API --> DB[("MySQL")]
+  BackOffice["Back office"] --> DB
+  DB -->|binlog| PS["PowerSync<br/>Service"]
+  PS -->|"streams changes"| App
+```
+
+### What Changes and What Stays
+
+|  | Before | After |
+| --- | --- | --- |
+| Reads | REST calls | Watched local SQLite queries (`useQuery`). The UI updates live. |
+| Writes | `POST` that fails offline | Write to SQLite. The client SDK adds the write to the [upload queue](/architecture/client-architecture#writing-data-via-sqlite-database-and-upload-queue) and calls your mutation uploader ([Step 5](#step-5-move-writes-to-the-upload-queue)) to post it. The client SDK retries until the backend API accepts or rejects the write. |
+| Back-office changes | Seen after a refresh | Appear on the device without a refresh. |
+| IDs | Server `UUID()` default | Generated on the device with `uuid()` (same `CHAR(36)` column). |
+| Backend API | REST endpoints | Read endpoints are no longer needed once every device runs the new app. `POST /api/sales` stays and accepts the sale ID that the device generated. |
+
+### Prompt for Your Coding Agent
+
+To have a coding agent do this migration, copy this prompt.
+
+```text Build with AI expandable icon=sparkles wrap
+You are migrating this project, an online-only React Native (Expo) app with a REST backend API on MySQL, to PowerSync, so that it works offline. The app will read and write a local SQLite database. The PowerSync Service streams changes from the MySQL binlog to the device, and the app uploads local writes through the existing backend API.
+
+## Sources
+
+Read these before you explore this project:
+
+- The migration guide (follow its steps in order): https://docs.powersync.com/migration-guides/mysql-react-native.md
+- The companion repo, a worked example of the same migration: https://github.com/powersync-community/powersync-pos-mysql-react-native-demo. `main` is the online-only app, and `powersync-expo` is the migrated app, including the backend API change. The full diff is https://github.com/powersync-community/powersync-pos-mysql-react-native-demo/compare/main...powersync-expo. Map each change onto this project, then check your result against that diff.
+
+## Explore, then interview me
+
+Explore this project first. Find:
+
+1. The tables the app reads and writes, and how their primary keys are generated (`AUTO_INCREMENT`, `BINARY(16)`, or `CHAR(36)`).
+2. The HTTP client, the types, and every read and write call the app makes.
+3. The backend API's write endpoints, the business rules they enforce, and the status codes they return.
+4. How the app gets its auth token, and whether the backend API publishes a JWKS.
+5. Whether the app runs in Expo Go, an Expo development build, or bare React Native.
+
+Then ask me, in one batch, everything that you can't determine and that affects correctness. Always ask:
+
+- Which data each device gets (the Sync Streams).
+- Whether I use PowerSync Cloud or self-host the PowerSync Service. On Cloud, MySQL needs a public route that allows PowerSync's IP addresses, because Private Endpoints don't currently support MySQL.
+- Where MySQL runs (self-managed, Aurora, or RDS) and which version.
+- Whether I can change MySQL's server options (GTID, binlog) and grant `REPLICATION` privileges, or whether a DBA runs that step.
+
+## Requirements
+
+These come from the guide and the pages it links. Treat them as requirements:
+
+- Use `@powersync/react-native` version 2.4.0 or later with `@op-engineering/op-sqlite` 18.x (below 19), in an Expo development build, not Expo Go. Connect with an `Authenticator` and a `MutationUploader`: `connect({ powerSyncEndpoint, authenticator, upload })`. Import the React hooks from `@powersync/react-native`.
+- Use MySQL 5.7 or later, and connect to the primary, never a replica. Turn GTID on, with binlog format `ROW` and row image `FULL`, set globally.
+- Tables the app writes use `CHAR(36)` UUID primary keys, not `BINARY(16)`. If they use `AUTO_INCREMENT`, follow Sequential ID Mapping: https://docs.powersync.com/client-sdks/advanced/sequential-id-mapping.md
+- Generate IDs with `uuid()` inside the SQLite `INSERT` (a parent's ID from `SELECT uuid()` in the same `writeTransaction`). The mutation uploader forwards each entry's `id`.
+- `DATETIME(3)` columns hold UTC. Device timestamps come from `strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`. The backend API binds the time as a UTC value that its driver doesn't shift by time zone.
+- Keep MySQL's `DECIMAL` columns (no schema change), and declare them `real`: PowerSync syncs `DECIMAL` as a number. Do money arithmetic in a decimal type or integer cents. `opData` holds a JS number for a `real` column, so upload money as a decimal string (`toFixed(2)`), and store it on the server without a floating-point step.
+- Put the scope key that the streams filter on (such as `store_id`) on every synced table: https://docs.powersync.com/sync/advanced/reducing-bucket-count.md#denormalizing-the-scope-key
+- Sync each device's own writes back to it. Otherwise, uploaded rows disappear from the device at the next checkpoint.
+- Tokens meet https://docs.powersync.com/configuration/auth/custom.md#jwt-requirements and carry every claim the streams filter on.
+- Each write endpoint accepts the device's `id`, and returns 200 for a repeat before it checks business rules. A duplicate-key error (MySQL 1062, `ER_DUP_ENTRY`) also returns 200 when the request carried an `id`. Reject a malformed value with a 400, not a 500, so it isn't retried forever.
+- In write endpoints, don't use `INSERT … ON DUPLICATE KEY UPDATE`, `INSERT IGNORE`, or an ORM save or upsert that merges into an existing row.
+- Run write endpoints at `READ COMMITTED`, so a business rule that waits on a lock sees rows committed during the wait.
+- In your mutation uploader, handle every entry in the transaction, or fail. Never complete a transaction with an entry you didn't send.
+- Classify every response. Only a 2xx response is a success. Have the API client refresh the token on a 401 and retry once. Treat 408 and 429 as retryable. On any other 4xx, the write is rejected: remove it from the queue, and tell the user. Keep each rejected write (local table or server dead-letter) so none is lost silently. Let everything else propagate so the client SDK retries.
+- Call `disconnectAndClear()` only once the upload queue is empty.
+- Don't add a second queue (AsyncStorage, a hand-written outbox table) next to PowerSync's upload queue.
+- Keep business rules in the backend API.
+
+## Verify
+
+When you finish, help me run these checks:
+
+1. Start the app online, then again with no network. Both times, the data loads from the local database.
+2. Make a write online. It reaches MySQL with the device's `CHAR(36)` ID, exact `DECIMAL` values, and a UTC `DATETIME(3)`, and it syncs back as one row, not two.
+3. Change a row directly in MySQL. The app updates without a refresh.
+4. Make a write offline, force-stop the app, open it again, then reconnect. The write uploads.
+5. Make a write that a business rule rejects (for example, one that conflicts with a write another device uploaded first), then reconnect. The app shows the rejection, and the rejected write is kept.
+```
+
+## Step 1: Prepare MySQL for Binlog Replication
+
+Devices need to show changes made by every writer to MySQL, not only the backend API. The PowerSync Service reads these from the [binary log](https://dev.mysql.com/doc/refman/8.4/en/binary-log.html) and streams them to devices as [deltas](/resources/architecture-guides/offline-first-architecture#delta-sync-incremental-pull).
+
+This step needs someone who can change MySQL's server options, restart it, and grant privileges. For detailed information about the binlog and GTID options, the replication user, and managed MySQL instances such as Aurora, see [MySQL Setup](/configuration/source-db/setup#mysql).
+
+### The Setup Script
+
+The companion repo turns on GTID in `docker-compose.yml` and creates the replication user in [`db/powersync.sql`](https://github.com/powersync-community/powersync-pos-mysql-react-native-demo/blob/powersync-expo/db/powersync.sql), which runs after the app's own `init.sql`. Replace `pos` with your database name.
+
+<Steps>
+  <Step title="Turn On GTID and the Binlog">
+    ```yaml docker-compose.yml
+    mysql:
+      image: mysql:8.4.13
+      # Turns on GTID. Binary logging, ROW format, and FULL row images are MySQL 8.x defaults.
+      command: --server-id=1 --log-bin=mysql-bin --gtid-mode=ON --enforce-gtid-consistency=ON
+    ```
+  </Step>
+  <Step title="Create a Replication User for the PowerSync Service">
+    ```sql
+    CREATE USER 'powersync'@'%' IDENTIFIED BY 'powersync'; -- local development password
+    GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO 'powersync'@'%';
+    GRANT SELECT ON pos.* TO 'powersync'@'%';
+    ```
+
+    See [Database User Configuration](/configuration/source-db/setup#database-user-configuration) for tables in other databases.
+  </Step>
+  <Step title="Verify the Settings">
+    ```sql
+    SELECT @@gtid_mode, @@enforce_gtid_consistency, @@log_bin, @@binlog_format, @@binlog_row_image;
+    -- ON, ON, 1, ROW, FULL
+    ```
+  </Step>
+</Steps>
+
+## Step 2: Run the PowerSync Service
+
+Devices download their data from the [PowerSync Service](/architecture/powersync-service), which holds each device's sync data and streams changes to it.
+
+### PowerSync Cloud
+
+Create a [PowerSync Cloud instance](/configuration/powersync-service/cloud-instances) and connect it to MySQL as the `powersync` user from Step 1. PowerSync Cloud hosts [bucket storage](/architecture/powersync-service#bucket-storage) for you.
+
+PowerSync Cloud [Private Endpoints](/configuration/source-db/private-endpoints) don't currently support MySQL, so MySQL needs a public route that allows [PowerSync's IP addresses](/configuration/source-db/security-and-ip-filtering). In the instance's client auth settings, set the JWKS URI to your backend API's JWKS, at a URL that PowerSync Cloud can reach from the internet.
+
+### Self-Hosted PowerSync
+
+The companion repo [self-hosts](/intro/self-hosting) the Service (`journeyapps/powersync-service:1.31.1`) with Docker Compose, in its [`docker-compose.yml`](https://github.com/powersync-community/powersync-pos-mysql-react-native-demo/blob/powersync-expo/docker-compose.yml). A self-hosted Service also needs a database for [bucket storage](/configuration/powersync-service/self-hosted-instances), which can be MongoDB or Postgres. The repo runs `mongo:8.0.40`. If you don't want to run either, use PowerSync Cloud. On a self-hosted Service, schedule the `compact` command. See [Compacting Buckets](/maintenance-ops/compacting-buckets#self-hosted-powersync).
+
+The repo's Service config:
+
+```yaml service.yaml
+replication:
+  connections:
+    - type: mysql
+      uri: mysql://powersync:powersync@mysql:3306/pos # Local development credentials.
+
+storage:
+  type: mongodb
+  uri: mongodb://mongo:27017/powersync
+
+port: 8080
+
+sync_config:
+  path: sync-config.yaml
+
+client_auth:
+  jwks_uri: http://server:8081/.well-known/jwks.json
+  audience: ["pos-api"]
+```
+
+If the password contains `@`, `:`, or `/`, set it in the separate `password` field, not in `uri`.
+
+On either deployment, set the audience that your tokens carry. Tokens also need every claim that your Sync Streams filter on (here, `store_id`). If your backend API doesn't issue JWTs yet, add a token endpoint and a JWKS as part of the migration. [Custom Authentication](/configuration/auth/custom) lists the required claims.
+
+In production, set up an alert for replication errors. See [Issue Alerts](/maintenance-ops/production-readiness-guide#issue-alerts).
+
+## Step 3: Define the Data That Each Device Gets
+
+Each device needs the full active catalog to ring up sales, and [its own store's sales](/resources/architecture-guides/offline-first-architecture#partial-sync) to look up and refund them. Use [Sync Streams](/sync/streams/overview) to define which rows go to which device:
+
+```yaml sync-config.yaml
+config:
+  edition: 3
+
+streams:
+  # The catalog, for every device.
+  catalog:
+    auto_subscribe: true
+    query: SELECT * FROM products WHERE active = true
+
+  # Production: this syncs every sale the store has made. Archive old sales on the server, or filter on a flag column.
+  store_sales:
+    auto_subscribe: true
+    queries:
+      - SELECT * FROM sales WHERE store_id = auth.parameter('store_id')
+      - SELECT * FROM sale_lines WHERE store_id = auth.parameter('store_id')
+```
+
+- `auth.parameter('store_id')` reads the token's `store_id` claim. The Service applies the filter, so other stores' sales never reach the device.
+- Deactivating a product (`active = false`, a soft delete) removes it from every device, because the row leaves the stream's scope. Devices need no [tombstone](/resources/architecture-guides/offline-first-architecture#tombstones-soft-deletes) handling.
+- `sale_lines` carries `store_id`, so the stream filters it directly. Put the scope key (here, `store_id`) on every synced table, and add and backfill it where it's missing. See [Denormalizing the Scope Key](/sync/advanced/reducing-bucket-count#denormalizing-the-scope-key).
+- To sync only recent sales, see [Sync Data by Time](/sync/advanced/sync-data-by-time).
+
+After you change this file, restart the self-hosted Service, or deploy the Sync Config on PowerSync Cloud. The Service then reprocesses the data. For a large database, see [Update Sync Streams](/maintenance-ops/self-hosting/update-sync-streams).
+
+## Step 4: Swap the App's Reads to Local SQLite
+
+The screens have to show the catalog and recent sales with no network, so they read the [local database](/resources/architecture-guides/offline-first-architecture#local-database) instead of calling the backend API.
+
+Install the client SDK and [OP-SQLite](https://www.npmjs.com/package/@op-engineering/op-sqlite), then build and run the app:
+
+```bash
+npx expo install @powersync/react-native @op-engineering/op-sqlite@18.2.5
+npx expo run:android
+```
+
+The authenticator and mutation uploader API needs `@powersync/react-native` version 2.4.0 or later. See the [React Native & Expo SDK](/client-sdks/reference/react-native-and-expo) reference. The package also re-exports the React hooks, so import them from it. OP-SQLite is native code, so the app runs in an [Expo development build](https://docs.expo.dev/develop/development-builds/introduction/), not Expo Go. See [Expo Go Support](/client-sdks/frameworks/expo-go-support).
+
+### Define the Schema
+
+PowerSync syncs MySQL rows into SQLite, so each MySQL column type maps to a SQLite type. See [MySQL Type Mapping](/sync/types#mysql-type-mapping).
+
+The [client-side schema](/architecture/client-architecture#client-side-schema-and-sqlite-database-structure) declares the local tables. PowerSync adds the `id` column, so you don't declare it:
+
+```ts src/lib/schema.ts
+// Production: PowerSync syncs DECIMAL as a number. Do money arithmetic in a decimal type or integer cents.
+export const AppSchema = new Schema({
+  products: new Table({ sku: column.text, name: column.text, price: column.real }),
+  sales: new Table({
+    terminal_id: column.text,
+    sold_at: column.text,
+    total: column.real,
+    kind: column.text,
+    original_sale_id: column.text,
+  }),
+  sale_lines: new Table({ sale_id: column.text, product_id: column.text, qty: column.integer, unit_price: column.real }),
+});
+```
+
+- **`DECIMAL` columns**: `DECIMAL(10,2)` syncs as a `REAL`, so declare `column.real` and format it for display.
+- **Declare only what the app reads**: The schema leaves out `active` and `store_id`. The Sync Streams filter on them in the Service.
+
+### On Startup: Open the Database and Connect
+
+Open the database and call `connect()`, with the mutation uploader from Step 5, when the app starts. The screens read local data, so they don't wait for the connection:
+
+```ts src/lib/powersync.ts
+/** The PowerSync Service as the Android emulator sees this computer. No trailing slash. */
+// Compose maps host port 8090 to the Service's port 8080. Production: use HTTPS.
+export const POWERSYNC_URL = 'http://10.0.2.2:8090';
+
+export const db = new PowerSyncDatabase({ schema: AppSchema, database: { dbFilename: 'pos.db' } });
+
+/** Gives PowerSync the API's own token. The PowerSync Service checks it against the API's JWKS. */
+const authenticator: Authenticator = {
+  // Cached in `api`: calls the API on first use and after invalidateCredentials().
+  resolveCredentials: () => api.token(),
+  // The client SDK calls this when the token is about to expire, or when the PowerSync Service rejects it.
+  invalidateCredentials: () => api.clearToken(),
+};
+
+export function startSync() {
+  // Not awaited: works offline, and the client SDK keeps retrying in the background.
+  // Production: on a fresh install with no network, the catalog is empty until the first sync.
+  // Await db.waitForFirstSync(), or show a syncing state until db.currentStatus.hasSynced is true.
+  db.connect({ powerSyncEndpoint: POWERSYNC_URL, authenticator, upload: uploadSale })
+    .catch((e) => console.warn('PowerSync connect', e));
+}
+```
+
+See [When `resolveCredentials()` is Called](/configuration/app-backend/client-side-integration#when-resolvecredentials-is-called).
+
+The root layout starts the sync and gives the screens the database through `PowerSyncContext`, which the [React hooks](/client-sdks/frameworks/react) read:
+
+```tsx src/app/_layout.tsx
+export default function RootLayout() {
+  useEffect(startSync, []);
+  return (
+    <PowerSyncContext.Provider value={db}>
+      <Stack screenOptions={{ headerShown: false }} />
+    </PowerSyncContext.Provider>
+  );
+}
+```
+
+### Replace the REST-Based Loads with Watch Queries
+
+The catalog now [watches](/client-sdks/watch-queries) a local query instead of calling the backend API. The screen also works offline:
+
+```tsx src/app/index.tsx
+// Watched queries: they re-run when a table they read changes, locally or from a sync.
+const { data: products } = useQuery<Product>('SELECT id, sku, name, price FROM products ORDER BY name');
+const { data: sales } = useQuery<Sale>(recentSalesSql); // The 20 most recent sales and refunds.
+```
+
+The full screen, with the `recentSalesSql` query, is in [`index.tsx`](https://github.com/powersync-community/powersync-pos-mysql-react-native-demo/blob/powersync-expo/app/src/app/index.tsx).
+
+### Code You Remove and Add
+
+Remove:
+
+- The `products()` and `sales()` `GET` calls in `api.ts`.
+- `load()` and `showError()`, with the "couldn't reach the server" error path.
+- The **Refresh** button.
+
+Add:
+
+- The schema, the authenticator, the mutation uploader (Step 5), and the watched queries.
+- A [sync status line](#step-7-test-offline-behavior) and the rejection banner.
+- In production, a diagnostics view and a `logger` for release builds. See [SDK Diagnostics](/maintenance-ops/production-readiness-guide#sdk-diagnostics).
+
+If your app signs a device out or re-enrolls it, call `disconnectAndClear()` only once the upload queue is empty (the `ps_crud` check in [Step 7](#step-7-test-offline-behavior)), because it deletes unsent writes.
+
+## Step 5: Move Writes to the Upload Queue
+
+A sale must be saved even when there is no network available, and it must reach the MySQL database [exactly once](/resources/architecture-guides/offline-first-architecture#exactly-once-delivery). PowerSync records every local write in its upload queue, in the same transaction as the write. The upload queue does the job of an [outbox](/resources/architecture-guides/offline-first-architecture#outbox-pattern).
+
+### Record a Sale Locally
+
+Ringing up a sale becomes a single local transaction: insert the sale, then its line items. `charge()` makes no network call, so it has no network error path. The screens update through their watched queries ([read-your-writes](/resources/architecture-guides/offline-first-architecture#optimistic-ui-read-your-writes)):
+
+```tsx src/app/index.tsx
+/** Records the sale locally, in one transaction. The client SDK queues it for upload. */
+async function charge() {
+  const items = [...cart];
+  await db.writeTransaction(async (tx) => {
+    const { id: saleId } = await tx.get<{ id: string }>('SELECT uuid() AS id');
+    await tx.execute(
+      "INSERT INTO sales (id, terminal_id, sold_at, total, kind) VALUES (?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), ?, 'sale')",
+      [saleId, terminalId, total(items)],
+    );
+    for (const [product, qty] of grouped(items)) {
+      await tx.execute(
+        'INSERT INTO sale_lines (id, sale_id, product_id, qty, unit_price) VALUES (uuid(), ?, ?, ?, ?)',
+        [saleId, product.id, qty, product.price],
+      );
+    }
+  });
+  setCart([]); // After the commit, so a failed write keeps the cart.
+}
+```
+
+The device generates every ID with PowerSync's `uuid()` function inside the transaction. The sale's ID comes from `SELECT uuid()`, because its lines need it. Each line gets `uuid()` in its `INSERT`. Because the ID exists before the upload, every retry targets the same row. See [Client ID](/sync/advanced/client-id) and [Idempotency Key](/resources/architecture-guides/offline-first-architecture#idempotency-key).
+
+The `strftime()` format matches how the Service sends `DATETIME(3)`, so local and synced rows sort the same way. The backend API takes `store_id` from the token, so the device doesn't write it.
+
+A refund is one `INSERT` into `sales`, with `uuid()` for its ID, `kind = 'refund'`, and `original_sale_id` set. While offline, a device can refund a sale that hasn't uploaded yet, because the device created that sale's ID. See [Make Sales Append-Only](/resources/architecture-guides/offline-first-pos#4-make-sales-append-only).
+
+### Upload Through the Existing API
+
+The client SDK calls the mutation uploader whenever the upload queue has writes. Each upload call posts one sale and its lines to the existing endpoint:
+
+```ts src/lib/uploader.ts
+// rejections (not shown): the store that the screen's banner reads. Production: it's lost on restart.
+
+// opData holds a JS number for a `real` column: send money as an exact 2-decimal string.
+const money = (v: number) => v.toFixed(2);
+
+/** Uploads the next queued transaction (a sale or refund, plus its lines) through the existing POST /api/sales. */
+export const uploadSale: MutationUploader = async ({ database }) => {
+  const tx = await database.getNextCrudTransaction();
+  if (!tx) return;
+  const saleEntry = tx.crud.find((e) => e.table === 'sales')!; // The app never updates or deletes sales, so this entry is the INSERT.
+  const sale = saleEntry.opData!;
+  try {
+    await api.postSale({
+      id: saleEntry.id,
+      kind: sale.kind,
+      sold_at: sale.sold_at,
+      total: money(sale.total),
+      original_sale_id: sale.original_sale_id ?? null,
+      lines: tx.crud
+        .filter((e) => e.table === 'sale_lines')
+        .map((l) => ({ id: l.id, product_id: l.opData!.product_id, qty: l.opData!.qty, unit_price: money(l.opData!.unit_price) })),
+    });
+  } catch (e) {
+    // Network errors, timeouts, 401 (api already retried with a new token), 408, 429, and 5xx: throw,
+    // so the transaction stays queued and the client SDK retries it.
+    if (!(e instanceof ApiError) || e.status === 401 || e.status === 408 || e.status === 429 || e.status >= 500) throw e;
+    // Any other 4xx: rejected and removed from the queue. Show it, then complete.
+    // Production: treat a 4xx as a rejection only if it carries the backend API's own error body. Retry any other 4xx.
+    // Production: keep rejected writes (a local-only table, or a dead-letter table on the server) so none is lost silently.
+    rejections.set(`${sale.kind === 'refund' ? 'Refund' : 'Sale'} not saved. ${e.message}`);
+  }
+  // Production: complete only when the response is the API's own (for example, it echoes the sale's ID). HTTPS removes most of this risk.
+  // Production: complete() also removes any entry in the transaction that wasn't sent. Send or reject each one.
+  await tx.complete();
+};
+```
+
+The uploader sends money as strings with two decimals, and the backend API stores them in the `DECIMAL` column unchanged.
+
+The `rejections` store is in [`uploader.ts`](https://github.com/powersync-community/powersync-pos-mysql-react-native-demo/blob/powersync-expo/app/src/lib/uploader.ts), and the screen's banner reads it.
+
+The backend API returns a 4xx only for a refund that it can't apply or a malformed API request. The mutation uploader handles each response as [Use Your Existing API](/handling-writes/write-path/existing-api) describes. The companion repo has only one write endpoint. If your app has several, route each table or operation to its own endpoint in the mutation uploader. Or send each transaction to one endpoint that routes its operations in the backend API, as the [Reference Write Implementation](/handling-writes/write-path/reference-write-implementation) does.
+
+The client SDK runs the upload loop from `connect()` while the app runs. While it's connected to the Service, it retries uploads that throw an error. While the Service is down, each new write starts another upload of the queue, oldest first, as long as the backend API responds. See [When `uploadData()` is Called](/configuration/app-backend/client-side-integration#when-uploaddata-is-called) for when the client SDK calls your mutation uploader. For uploads while the app is in the background, see [Background Syncing](/client-sdks/advanced/background-syncing).
+
+### Change One Endpoint in the Backend API
+
+`POST /api/sales` now accepts the sale's `id` and `sold_at` from the device. Uploads are retried, so the same sale or refund can arrive twice. The endpoint returns 200 for a repeat before it checks the business rule. Otherwise, a retried refund would get a 409, because its own first upload already refunded the sale:
+
+```ts server/src/index.ts
+// Safe to repeat: the device sends its own IDs and retries until it gets an answer.
+app.post('/api/sales', requireAuth, async (req, res) => {
+  const { id, sold_at, kind = 'sale', total, original_sale_id, lines = [] } = req.body;
+  const { terminalId, storeId } = res.locals.auth as Auth;
+  // Production: validate the request (kind, lines, quantities, and a refund's total against the sale).
+  const soldAt = datetime(sold_at); // Production: check sold_at against a wrong device clock.
+  const conn = await pool.getConnection();
+  try {
+    // READ COMMITTED: the refund check below sees a refund that another request committed while this one
+    // waited for the lock. At MySQL's default, REPEATABLE READ, the repeat check fixes the snapshot before the wait,
+    // so both refunds pass.
+    await conn.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED'); // The next transaction only.
+    await conn.beginTransaction();
+    // A repeat of a sale that's already in MySQL gets 200 before any business rule runs.
+    // Production: if the existing sale belongs to another store or terminal, return 400 instead.
+    if (id) {
+      const [rows] = await conn.query<RowDataPacket[]>('SELECT 1 FROM sales WHERE id = ?', [id]);
+      if (rows.length) {
+        await conn.rollback();
+        res.json({ id });
+        return;
+      }
+    }
+    const saleId = id ?? (await conn.query<RowDataPacket[]>('SELECT UUID() AS id'))[0][0].id; // Older app versions send no ID.
+    if (kind === 'refund') {
+      // FOR UPDATE locks the original sale, so two refunds of it queue here instead of both passing the check.
+      const [orig] = await conn.query<RowDataPacket[]>(
+        'SELECT id FROM sales WHERE id = ? AND store_id = ? FOR UPDATE', [original_sale_id, storeId]);
+      // ...a refund of a sale that isn't in this store gets 404.
+      // Another refund, not this one: a concurrent copy of this request may have committed during the lock wait.
+      const [refunds] = await conn.query<RowDataPacket[]>(
+        'SELECT 1 FROM sales WHERE original_sale_id = ? AND id <> ? LIMIT 1', [original_sale_id, saleId]);
+      if (refunds.length) {
+        await conn.rollback();
+        res.status(409).json({ error: 'This sale was already refunded.' });
+        return;
+      }
+    }
+    await conn.query(
+      'INSERT INTO sales (id, store_id, terminal_id, sold_at, total, kind, original_sale_id) VALUES (?, ?, ?, COALESCE(?, UTC_TIMESTAMP(3)), ?, ?, ?)',
+      [saleId, storeId, terminalId, soldAt, money(total), kind, original_sale_id ?? null],
+    );
+    // ...insert the lines with the device's IDs: COALESCE(?, UUID()).
+    await conn.commit();
+    res.status(201).json({ id: saleId });
+  } catch (e: any) {
+    await conn.rollback();
+    // A concurrent copy of this request inserted the same ID first.
+    if (e.code === 'ER_DUP_ENTRY' && id) {
+      res.json({ id });
+      return;
+    }
+    throw e;
+  } finally {
+    conn.release();
+  }
+});
+```
+
+- **Why check first**: `INSERT … ON DUPLICATE KEY UPDATE` can overwrite an existing row, and `INSERT IGNORE` turns foreign-key and truncation errors into warnings.
+- **Concurrent retries**: Two copies of the same request can both miss the check. The second `INSERT` then fails with MySQL error 1062, [`mysql2`](https://sidorares.github.io/node-mysql2/docs) sets `code` to `ER_DUP_ENTRY`, and the endpoint returns 200.
+- **Bad values**: `money()` and `datetime()` reject a malformed value with a 400, so the mutation uploader rejects the write instead of retrying a 500 forever.
+
+Deploy this endpoint change before any device runs the new app. The old endpoint ignores the device's ID, so each retry would store a duplicate sale.
+
+### Business Rules Stay in the Backend API
+
+Many POS apps block refunds while offline, so allowing them is a design choice. If your app allows them, the backend API must reject a second refund of the same sale, including one recorded offline: that device's upload gets the 409, and a banner tells the cashier. In production, record the rejected refund for a supervisor to review. See [Write Down Your Conflict Rules](/resources/architecture-guides/offline-first-pos#9-write-down-your-conflict-rules).
+
+<Columns cols={2}>
+  <Frame caption="Before: the second refund rejected while online.">
+    ![Baseline register screen with the error banner This sale was already refunded](/images/migration-guides/mysql-react-native/before-refund-409.png)
+  </Frame>
+
+  <Frame caption="After: refunded offline, then rejected on upload.">
+    ![Register screen with the banner Refund not saved. This sale was already refunded](/images/migration-guides/mysql-react-native/after-rejected-banner.png)
+  </Frame>
+</Columns>
+
+<Warning>
+  **Before you ship**: The companion repo marks production hardening with `// Production:` comments. The most important ones:
+
+  - **An ID reused by another device or store**: The repeat check matches the other row, so the endpoint returns 200 and the new write is lost. Check who owns the existing row, and return 400.
+  - **The device clock**: `sold_at` comes from the device. Check it against the backend API's clock.
+  - **Rejected writes**: The mutation uploader removes a rejected sale or refund from the queue, and the client SDK removes it from the device at the next sync (see [Client-Side Mutations](/architecture/consistency#client-side-mutations)). Only the banner remains, until the app restarts. Keep rejected writes in a local-only table, or have the backend API record them in a dead-letter table that syncs back.
+</Warning>
+
+## Step 6: Back-Office Price Changes Show Without a Refresh
+
+The back office still writes directly to MySQL. The binlog carries the change to the Service, which streams it to the device. In the companion repo, running locally on an emulator, a price change reaches the screen within seconds of the update.
+
+If a device has sales in its upload queue, the client SDK applies downloaded changes after those sales upload, so you don't write merge code. Until then, the device shows the old price. A line's price is the price when it went into the cart. See [Snapshot the Price at the Moment of Sale](/resources/architecture-guides/offline-first-pos#10-snapshot-the-price-at-the-moment-of-sale).
+
+## Step 7: Test Offline Behavior
+
+To test offline behavior, turn on airplane mode in the emulator: `adb shell cmd connectivity airplane-mode enable`. You can also stop the backend API and PowerSync Service containers: `docker compose stop server powersync`.
+
+The example app's [status line](/resources/architecture-guides/offline-first-pos#11-make-sync-status-visible-per-pos-device-and-per-store) reads the connection state with `useStatus()`. For writes waiting to upload, it watches the upload queue's table, `ps_crud`, with `useQuery` and `SELECT EXISTS (SELECT 1 FROM ps_crud)`. If "Changes pending." stays without "Offline.", uploads are failing, for example when the backend API is down.
+
+<Columns cols={2}>
+  <Frame caption="Before: ringing up a sale with no network shows an error.">
+    ![Baseline register screen with the error banner Couldn't reach the server](/images/migration-guides/mysql-react-native/before-offline-charge.png)
+  </Frame>
+
+  <Frame caption="After: the sale is saved and queued for upload.">
+    ![Register screen with the new sale at the top and the line Offline. Changes pending.](/images/migration-guides/mysql-react-native/after-offline-sale.png)
+  </Frame>
+</Columns>
+
+The upload queue is in the local SQLite database, so an app crash or a killed process doesn't lose unsent sales. To check, force-stop the app while offline (`adb shell am force-stop com.example.pos`), then open it again. Queued sales still show, and they upload when the device reconnects.
+
+Power loss or an OS crash can still lose the last few sales, because the client SDK opens the database with `synchronous = NORMAL`. Setting `sqliteOptions: { synchronous: 'FULL' }` in the `database` options of `PowerSyncDatabase` keeps them, at the cost of a disk sync on every transaction. In TypeScript, the value needs a cast, because the SDK doesn't export its type. See [SQLite Performance Optimizations](/client-sdks/advanced/performance-optimization).
+
+<Warning>
+  At app start, `api` has no token in memory, so `resolveCredentials()` calls the backend API's token endpoint. If the backend API is down at that point, the app can't connect to the Service either. Reads from the local SQLite database still work. To keep downloads running through an API outage, store the last token in the device's secure storage, and return it from `resolveCredentials()` until it expires.
+</Warning>
+
+## Schema Changes
+
+MySQL schema changes need a few steps. For example, to add `discount DECIMAL(10,2) NULL` to `sale_lines`:
+
+1. Run `ALTER TABLE`. The Service reads it from the binlog, with no re-replication.
+2. On devices, existing rows don't get the new column until each row changes in MySQL. To backfill them, update every row, or redeploy the [Sync Config](/sync/streams/overview) to take a new snapshot.
+3. On the client, add `discount: column.real`. The client schema has no migrations.
+4. If the app writes the field, add it to the mutation uploader's payload, and accept it in the endpoint.
+
+See [MySQL Specifics](/maintenance-ops/implementing-schema-changes#mysql-specifics) for the full workflow.
+
+## Next Steps
+
+<CardGroup cols={2}>
+  <Card title="MySQL Setup" icon="database" href="/configuration/source-db/setup#mysql">
+    Full MySQL source database setup.
+  </Card>
+
+  <Card title="React Native & Expo SDK" icon="code" href="/client-sdks/reference/react-native-and-expo">
+    Reference for the React Native & Expo SDK.
+  </Card>
+
+  <Card title="Offline-First Fundamentals" icon="book" href="/resources/architecture-guides/offline-first-architecture">
+    The terms and patterns behind this guide.
+  </Card>
+
+  <Card title="POS Architecture" icon="store" href="/resources/architecture-guides/offline-first-pos">
+    Conflict rules, price snapshots, and sync status for each POS device.
+  </Card>
+</CardGroup>
